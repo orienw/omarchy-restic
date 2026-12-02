@@ -1375,6 +1375,9 @@ class ResticStatusTest(unittest.TestCase):
             'Authorization: "Bearer quoted-bearer"': ["quoted-bearer"],
             '{"Authorization":"Bearer json-bearer"}': ["json-bearer"],
             'password=amp&tail"quote-tail': ["amp", "tail", "quote-tail"],
+            'msg="server returned {\\"token\\":\\"escaped-secret\\"}"': ["escaped-secret"],
+            'Authorization: "Token scheme-secret"': ["scheme-secret"],
+            "Authorization: SharedKey account:shared-secret": ["shared-secret"],
         }
         for message, secrets in cases.items():
             with self.subTest(message=message):

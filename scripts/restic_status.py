@@ -65,8 +65,9 @@ RESTIC_SOURCE_VARIABLES = {
 }
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 URI_USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]+@", re.IGNORECASE)
+# A key may be quoted, also with escaped quotes as in JSON inside a quoted field.
 ASSIGNMENT_KEY = re.compile(
-    r"""(?P<quote>["']?)(?P<name>\b[A-Za-z0-9_][A-Za-z0-9_-]{0,127})(?P=quote)"""
+    r"""(?P<quote>(?:\\?["'])?)(?P<name>\b[A-Za-z0-9_][A-Za-z0-9_-]{0,127})(?P=quote)"""
     r"(?P<separator>\s*[:=]\s*)"
 )
 # An unquoted value ends at "&" only where another query parameter starts.
@@ -78,9 +79,11 @@ ASSIGNMENT_VALUE = re.compile(
 AUTHORIZATION = re.compile(
     r"(?i)\b(?P<name>(?:proxy[_-]?)?authorization)"
     r"(?P<separator>[\"']?\s*[:=]\s*[\"']?)"
-    r"(?:(?P<scheme>bearer|basic)\s+)?"
+    r"(?:(?P<scheme>[A-Za-z][A-Za-z0-9-]*)\s+)?"
     r"(?P<value>[^\s,;]+)"
 )
+# Any other word before the value may be part of the credential.
+AUTHORIZATION_SCHEMES = {"basic", "bearer", "digest", "negotiate", "token"}
 BEARER_TOKEN = re.compile(
     r"(?i)\b(?P<scheme>bearer)\s+(?P<value>[A-Za-z0-9._~+/=-]+)"
 )
@@ -489,7 +492,9 @@ def redact_assignments(value: str) -> str:
 def redact_authorization(match: re.Match[str]) -> str:
     scheme = match.group("scheme")
     prefix = match.group("name") + match.group("separator")
-    return prefix + (scheme + " " if scheme else "") + "[redacted]"
+    if scheme and scheme.lower() in AUTHORIZATION_SCHEMES:
+        return prefix + scheme + " [redacted]"
+    return prefix + "[redacted]"
 
 
 def redact_bearer(match: re.Match[str]) -> str:
