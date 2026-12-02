@@ -1244,6 +1244,27 @@ class ResticStatusTest(unittest.TestCase):
         self.assertIn("bypass=true", sanitized)
         self.assertGreaterEqual(sanitized.count("[redacted]"), 8)
 
+    def test_credentials_nested_in_urls_quoted_fields_and_json_are_redacted(self):
+        cases = {
+            "GET https://s3.example.com/b?X-Amz-Signature=sig-secret&token=url-secret&part=1 failed":
+                ["sig-secret", "url-secret"],
+            "https://account.blob.core.windows.net/c?sv=2024&sig=sas-secret&se=1": ["sas-secret"],
+            'level=error msg="connect failed password=quoted-secret retry"': ["quoted-secret"],
+            '{"password":"json-secret","api_key":"json-key","status":"fine"}': ["json-secret", "json-key"],
+            'Authorization: "Bearer quoted-bearer"': ["quoted-bearer"],
+            '{"Authorization":"Bearer json-bearer"}': ["json-bearer"],
+            'password=amp&tail"quote-tail': ["amp", "tail", "quote-tail"],
+        }
+        for message, secrets in cases.items():
+            with self.subTest(message=message):
+                sanitized = restic_status.sanitize(message)
+                for secret in secrets:
+                    self.assertNotIn(secret, sanitized)
+                self.assertIn("[redacted]", sanitized)
+
+        self.assertIn("&part=1 failed", restic_status.sanitize(next(iter(cases))))
+        self.assertIn('"status":"fine"', restic_status.sanitize('{"password":"x","status":"fine"}'))
+
     def test_redaction_handles_unclosed_quoted_backslash_runs_in_linear_time(self):
         self.assertEqual(
             restic_status.sanitize(r'secret="sec \" ret"'),

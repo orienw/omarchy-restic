@@ -60,15 +60,19 @@ PROCESS_RESULTS = {"", "exit-code", "signal", "core-dump"}
 UNIT_PATTERN = re.compile(r"^[A-Za-z0-9_.:@-]+\.(?:service|timer)$")
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 URI_USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]+@", re.IGNORECASE)
-ASSIGNMENT = re.compile(
-    r"(?P<name>\b[A-Za-z0-9_][A-Za-z0-9_-]{0,127})"
+ASSIGNMENT_KEY = re.compile(
+    r"""(?P<quote>["']?)(?P<name>\b[A-Za-z0-9_][A-Za-z0-9_-]{0,127})(?P=quote)"""
     r"(?P<separator>\s*[:=]\s*)"
-    r'(?P<value>"(?:[^"\\]|\\.)*"|'
-    r"'(?:[^'\\]|\\.)*'|[^\s,;]+)"
+)
+# An unquoted value ends at "&" only where another query parameter starts.
+ASSIGNMENT_VALUE = re.compile(
+    r'"(?:[^"\\]|\\.)*"|'
+    r"'(?:[^'\\]|\\.)*'|"
+    r"(?:[^\s,;&]|&(?![A-Za-z0-9_-]+=))+"
 )
 AUTHORIZATION = re.compile(
     r"(?i)\b(?P<name>(?:proxy[_-]?)?authorization)"
-    r"(?P<separator>\s*[:=]\s*)"
+    r"(?P<separator>[\"']?\s*[:=]\s*[\"']?)"
     r"(?:(?P<scheme>bearer|basic)\s+)?"
     r"(?P<value>[^\s,;]+)"
 )
@@ -441,6 +445,8 @@ def credential_name(value: str) -> bool:
                 "credential",
                 "credentials",
                 "sas",
+                "sig",
+                "signature",
                 "secret",
                 "secrets",
                 "token",
@@ -454,10 +460,19 @@ def credential_name(value: str) -> bool:
     )
 
 
-def redact_assignment(match: re.Match[str]) -> str:
-    if not credential_name(match.group("name")):
-        return match.group(0)
-    return match.group("name") + match.group("separator") + "[redacted]"
+# Only a credential's value is consumed, so a credential nested in a URL, a
+# quoted message, or JSON under an ordinary key is still found.
+def redact_assignments(value: str) -> str:
+    parts = []
+    position = 0
+    while key := ASSIGNMENT_KEY.search(value, position):
+        parts.append(value[position:key.end()])
+        position = key.end()
+        if credential_name(key.group("name")) and (secret := ASSIGNMENT_VALUE.match(value, position)):
+            parts.append("[redacted]")
+            position = secret.end()
+    parts.append(value[position:])
+    return "".join(parts)
 
 
 def redact_authorization(match: re.Match[str]) -> str:
@@ -475,7 +490,7 @@ def sanitize(text: Any, limit: int = 360) -> str:
     value = URI_USERINFO.sub(r"\1[redacted]@", value)
     value = AUTHORIZATION.sub(redact_authorization, value)
     value = BEARER_TOKEN.sub(redact_bearer, value)
-    value = ASSIGNMENT.sub(redact_assignment, value)
+    value = redact_assignments(value)
     if len(value) > limit:
         return value[: limit - 3] + "..."
     return value
