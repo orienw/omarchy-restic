@@ -202,7 +202,6 @@ Item {
       "--snapshot=" + String(snapshot.id),
       "--snapshot-time=" + String(snapshot.time || ""),
       "--path=" + String(entry.path),
-      "--type=" + String(entry.type || "file"),
       "--target-root=" + restoreDirectory
     ]
     restorer.running = true

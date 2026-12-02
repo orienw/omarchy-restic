@@ -207,23 +207,20 @@ def restore(
     base: list[str],
     snapshot: str,
     path: str,
-    kind: str,
     folder: Path,
     emit: Callable[[dict[str, Any]], None],
     env: dict[str, str] | None = None,
 ) -> None:
     name = PurePosixPath(path).name
     restored = folder / name
-    if kind == "dir":
-        command = base + ["restore", f"{snapshot}:{path}", "--target", str(restored)]
-    else:
-        # restic cannot restore a file as a subfolder, so restore its parent
-        # and include only the file, escaped so its name is not a pattern.
-        command = base + [
-            "restore", f"{snapshot}:{PurePosixPath(path).parent}",
-            "--target", str(folder),
-            "--include", "/" + escape_pattern(name),
-        ]
+    # Restoring the parent and including only the entry, escaped so its name is
+    # not a pattern, keeps the entry's own mode and times. restic cannot restore
+    # a file as a subfolder, and a folder restored as the target loses them.
+    command = base + [
+        "restore", f"{snapshot}:{PurePosixPath(path).parent}",
+        "--target", str(folder),
+        "--include", "/" + escape_pattern(name),
+    ]
 
     env = dict(env) if env is not None else status.restic_environment()
     env["RESTIC_PROGRESS_FPS"] = "1"
@@ -324,7 +321,6 @@ def parser() -> argparse.ArgumentParser:
     restoring.add_argument("--snapshot", required=True)
     restoring.add_argument("--snapshot-time", default="")
     restoring.add_argument("--path", required=True)
-    restoring.add_argument("--type", default="file")
     restoring.add_argument("--target-root", required=True, type=status.expanded_path)
     return result
 
@@ -359,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
             snapshot = snapshot_id(args.snapshot)
             folder = unique_directory(args.target_root, restore_label(job, args.snapshot_time))
             try:
-                restore(base, snapshot, path, args.type, folder, emit, status.restic_environment(job))
+                restore(base, snapshot, path, folder, emit, status.restic_environment(job))
             except OSError:
                 remove_if_empty(folder)
                 raise

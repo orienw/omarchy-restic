@@ -59,14 +59,10 @@ if mode in ("slow", "partial", "wrapper", "wrapper-cleanup"):
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     time.sleep(30)
 target = Path(args[args.index("--target") + 1])
-if "--include" in args:
-    name = re.sub(r"\\\\(.)", r"\\1", args[args.index("--include") + 1].lstrip("/"))
-    if mode != "empty":
-        target.mkdir(parents=True, exist_ok=True)
-        (target / name).write_text("restored")
-else:
+name = re.sub(r"\\\\(.)", r"\\1", args[args.index("--include") + 1].lstrip("/"))
+if mode != "empty":
     target.mkdir(parents=True, exist_ok=True)
-    (target / "inside.txt").write_text("restored")
+    (target / name).write_text("restored")
 print(json.dumps({"message_type": "summary", "files_restored": 1, "bytes_restored": 8}))
 """
 
@@ -114,8 +110,8 @@ class ResticBrowseTest(unittest.TestCase):
         os.environ.pop("FAKE_RESTIC_MODE", None)
         self.temporary.cleanup()
 
-    def restore(self, path: str, kind: str) -> dict:
-        restic_browse.restore([str(self.restic), "--json"], SNAPSHOT, path, kind, self.folder, self.events.append)
+    def restore(self, path: str) -> dict:
+        restic_browse.restore([str(self.restic), "--json"], SNAPSHOT, path, self.folder, self.events.append)
         return self.events[-1]
 
     def restic_args(self) -> list[str]:
@@ -140,7 +136,7 @@ class ResticBrowseTest(unittest.TestCase):
             self.assertEqual((scripts / name).read_bytes(), contents)
 
     def test_file_restore_includes_only_the_escaped_file_from_its_parent(self):
-        event = self.restore("/home/test/x*y [1]?.txt", "file")
+        event = self.restore("/home/test/x*y [1]?.txt")
 
         args = self.restic_args()
         self.assertIn(f"{SNAPSHOT}:/home/test", args)
@@ -150,25 +146,25 @@ class ResticBrowseTest(unittest.TestCase):
         self.assertEqual(event["path"], str(self.folder / "x*y [1]?.txt"))
         self.assertIn({"type": "progress", "percent": 0.5}, self.events)
 
-    def test_directory_restore_keeps_the_folder_name(self):
-        event = self.restore("/home/test/Documents", "dir")
+    def test_directory_restore_includes_the_folder_from_its_parent(self):
+        event = self.restore("/home/test/Documents")
 
         args = self.restic_args()
-        self.assertIn(f"{SNAPSHOT}:/home/test/Documents", args)
-        self.assertNotIn("--include", args)
+        self.assertIn(f"{SNAPSHOT}:/home/test", args)
+        self.assertEqual(args[args.index("--include") + 1], "/Documents")
+        self.assertEqual(args[args.index("--target") + 1], str(self.folder))
         self.assertEqual(event["path"], str(self.folder / "Documents"))
-        self.assertTrue((self.folder / "Documents" / "inside.txt").is_file())
 
     def test_failed_restore_reports_the_error_and_removes_the_empty_folder(self):
         os.environ["FAKE_RESTIC_MODE"] = "password"
-        event = self.restore("/home/test/notes.md", "file")
+        event = self.restore("/home/test/notes.md")
 
         self.assertEqual(event, {"type": "error", "error": "Wrong repository password", "folder": ""})
         self.assertFalse(self.folder.exists())
 
     def test_restore_that_writes_nothing_is_an_error(self):
         os.environ["FAKE_RESTIC_MODE"] = "empty"
-        event = self.restore("/home/test/notes.md", "file")
+        event = self.restore("/home/test/notes.md")
 
         self.assertEqual(event["type"], "error")
         self.assertEqual(event["error"], "Nothing was restored")
@@ -494,7 +490,7 @@ class ResticRoundTripTest(unittest.TestCase):
             self.assertEqual(listing["kind"], "file")
             result = browse(
                 "restore", "--snapshot", snapshot["id"], "--snapshot-time", snapshot["time"],
-                "--path", str(root / "notes.md"), "--type", "file",
+                "--path", str(root / "notes.md"),
                 "--target-root", str(root / "Restored"),
             )
             self.assertEqual(result["type"], "done", result)
@@ -533,7 +529,7 @@ class ResticRoundTripTest(unittest.TestCase):
             self.assertEqual(names.count("name-\ufffd"), 2)
 
             restored = browse("restore", "--snapshot", snapshot, "--path", str(source / "name-\ufffd"),
-                              "--type", "file", "--target-root", str(root / "Restored"))
+                              "--target-root", str(root / "Restored"))
             self.assertEqual(restored["type"], "error")
             self.assertFalse((root / "Restored").exists() and any((root / "Restored").iterdir()))
 
@@ -602,6 +598,8 @@ class ResticRoundTripTest(unittest.TestCase):
             for name in ("x*y.txt", "xay.txt", "[br].txt", "q?.txt", "next\u0085line.txt", "para\u2029.txt"):
                 (source / "Docs" / name).write_text(name)
             (source / "Docs" / "sub" / "b.txt").write_text("nested")
+            (source / "Docs" / "sub").chmod(0o755)
+            os.utime(source / "Docs" / "sub", (1577934245, 1577934245))
             (root / "repository").write_text(str(root / "repo"))
             (root / "password").write_text("secret")
             config = root / "jobs.json"
@@ -632,13 +630,16 @@ class ResticRoundTripTest(unittest.TestCase):
 
             target = root / "Restored"
             restored = browse("restore", "--snapshot", snapshot["id"], "--snapshot-time", snapshot["time"],
-                              "--path", docs + "/x*y.txt", "--type", "file", "--target-root", str(target))
+                              "--path", docs + "/x*y.txt", "--target-root", str(target))
             self.assertEqual(restored["type"], "done")
             self.assertEqual(sorted(path.name for path in Path(restored["folder"]).iterdir()), ["x*y.txt"])
 
-            folder = browse("restore", "--snapshot", snapshot["id"], "--path", docs + "/sub", "--type", "dir",
+            folder = browse("restore", "--snapshot", snapshot["id"], "--path", docs + "/sub",
                             "--target-root", str(target))
+            self.assertEqual(sorted(path.name for path in Path(folder["folder"]).iterdir()), ["sub"])
             self.assertEqual(Path(folder["path"], "b.txt").read_text(), "nested")
+            self.assertEqual(Path(folder["path"]).stat().st_mode & 0o777, 0o755)
+            self.assertEqual(Path(folder["path"]).stat().st_mtime, 1577934245)
             self.assertNotEqual(folder["folder"], restored["folder"])
 
 
