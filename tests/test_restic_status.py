@@ -835,6 +835,21 @@ class ResticStatusTest(unittest.TestCase):
                 self.assertEqual(job["repository"], expected)
                 self.assertEqual(job["discoveryError"], "")
 
+    def test_discovery_uses_the_restic_the_backup_command_names(self):
+        script = self.root / "backup.sh"
+        script.write_text("\n".join([
+            "#!/bin/bash", f"export RESTIC_REPOSITORY_FILE={self.repository}",
+            f"export RESTIC_PASSWORD_FILE={self.password}", "RESTIC=/usr/bin/restic",
+            "nice -n19 ~/.local/bin/restic backup /home",
+        ]))
+        self.assertEqual(self.discover(str(script))["restic"], str(Path.home() / ".local/bin/restic"))
+        properties = restic_status.parse_properties(
+            "ExecStart={ path=/usr/bin/restic ; argv[]=restic backup /home ; ignore_errors=no ; }"
+        )
+        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
+            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        self.assertEqual(job["restic"], "/usr/bin/restic")
+
     def test_session_settings_apply_only_to_jobs_that_declare_none(self):
         session = {"RESTIC_REPOSITORY_FILE": str(self.repository), "RESTIC_PASSWORD_COMMAND": "session-secret"}
         with patch.dict(os.environ, session):

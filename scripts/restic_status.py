@@ -1308,14 +1308,13 @@ def discovered_job(
     )
     tag = flag_value(backup_tokens, "--tag", variables) or ""
 
-    executable = "restic"
-    direct_restic = next(
-        (path for path, _ in entries if Path(path).name == "restic"), ""
-    )
-    if direct_restic:
-        executable = direct_restic
-    elif variables.get("RESTIC"):
-        executable = variables["RESTIC"]
+    # The restic the backup command names, or the one systemd resolved for a
+    # bare name in ExecStart.
+    executable = expand_static_value(shlex.quote(backup_tokens[0]), variables) or ""
+    if "/" not in executable:
+        executable = next(
+            (path for path, _ in entries if Path(path).name == "restic"), ""
+        ) or executable or "restic"
 
     name = discovered_name(description, service)
     missing = []

@@ -70,7 +70,7 @@ The plugin discovers restic jobs automatically. It lists user systemd timers, in
 - The service and timer names
 - `RESTIC_REPOSITORY_FILE`, or `RESTIC_REPOSITORY` / `--repo`
 - `RESTIC_PASSWORD_FILE`, or `RESTIC_PASSWORD_COMMAND` / `--password-command`
-- The restic executable when statically assigned
+- The restic executable the backup command names, when its path is static
 - The backup tag when present
 
 Discovery never sources or executes a backup script. Direct restic commands and static shell assignments are supported. Assignments count in the order the script makes them, so one made after the backup command does not change it, and assignments in front of the command, as in `env RESTIC_REPOSITORY=/srv/restic restic backup`, apply to it. Flags on the restic command beat the unit's environment, and a file beats its alternative. A password command runs as you, the same way restic runs it for the backup service, so it must work from the Omarchy shell's session (for example `secret-tool` with an unlocked keyring). Variables exported in that session count too, so a `RESTIC_PASSWORD_COMMAND` set there is used for any discovered job that declares no password source of its own. The same goes for a repository. Dynamic command construction and unusual credential loading need an override.
