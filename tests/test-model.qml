@@ -278,18 +278,38 @@ ShellRoot {
         root.fail("an unrelated unknown component kept a repaired alert from rearming")
         return
       }
-      var overdueCheck = { code: "integrity-attention", message: "Integrity check is overdue", severity: "warning" }
-      var checkJob = function(status, active) {
+      var overdueCheck = { code: "integrity-overdue", message: "Integrity check is overdue", severity: "warning" }
+      var checkJob = function(status, active, issues) {
         return { id: "home", name: "Home", status: status,
           service: { unit: "restic-home.service", active: active },
-          integrity: { status: "attention", lastRun: { finishedAt: "2026-08-01T03:00:00Z" } },
-          issues: [overdueCheck] }
+          integrity: { status: "attention", unit: "restic-home-check.service",
+            lastRun: { finishedAt: "2026-08-01T03:00:00Z" } },
+          issues: issues || [overdueCheck] }
       }
       var checkAlert = alertsFor({}, [checkJob("attention", false)])
       var duringBackup = alertsFor(checkAlert.known, [checkJob("running", true)])
       var afterBackup = alertsFor(duringBackup.known, [checkJob("attention", false)])
       if (checkAlert.notices.length !== 1 || duringBackup.notices.length !== 0 || afterBackup.notices.length !== 0) {
         root.fail("a running backup made an unresolved integrity alert notify again")
+        return
+      }
+      if (checkAlert.notices[0].indexOf("restic-home-check.service") === -1
+          || checkAlert.notices[0].indexOf("restic-home.service") !== -1) {
+        root.fail("an integrity alert did not open the check's journal: " + JSON.stringify(checkAlert.notices[0]))
+        return
+      }
+      var checkTimerOff = { code: "integrity-timer", message: "Integrity-check timer needs attention", severity: "warning" }
+      var timerRepaired = alertsFor(alertsFor({}, [checkJob("attention", false, [checkTimerOff])]).known,
+        [checkJob("attention", false)])
+      if (timerRepaired.notices.length !== 1) {
+        root.fail("an overdue check found after a timer repair did not notify")
+        return
+      }
+      var bothBroken = alertsFor({}, [checkJob("attention", false,
+        [{ code: "last-run-failed", message: "Backup failed", severity: "critical" }, overdueCheck])])
+      if (bothBroken.notices.length !== 2 || bothBroken.notices[0].indexOf("restic-home.service") === -1
+          || bothBroken.notices[1].indexOf("restic-home-check.service") === -1) {
+        root.fail("backup and integrity alerts did not each open their own journal")
         return
       }
       var retryFailed = alertsFor(first.known, [{ id: "home", name: "Home", status: "attention",

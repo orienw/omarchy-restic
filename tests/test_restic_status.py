@@ -2185,7 +2185,7 @@ class ResticStatusTest(unittest.TestCase):
 
         self.assertEqual(job["service"]["lastRun"]["result"], "success")
         self.assertEqual(job["integrity"]["statusText"], "Integrity check exited with status 1")
-        [issue] = [entry for entry in job["issues"] if entry["code"] == "integrity-attention"]
+        [issue] = [entry for entry in job["issues"] if entry["code"] == "integrity-failed"]
         self.assertEqual(issue["message"], "Integrity check exited with status 1")
 
     def test_unavailable_integrity_service_cannot_reuse_a_healthy_verdict(self):

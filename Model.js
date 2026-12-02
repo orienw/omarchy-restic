@@ -189,9 +189,13 @@ function findJob(jobs, jobId) {
   return null
 }
 
-function backupUnit(job) {
-  var unit = job && job.service ? String(job.service.unit || "") : ""
+function serviceUnit(value) {
+  var unit = String(value || "")
   return /^(?:[A-Za-z0-9_.:@-]|\\x[0-9a-f]{2})+\.service$/.test(unit) ? unit : ""
+}
+
+function backupUnit(job) {
+  return serviceUnit(job && job.service ? job.service.unit : "")
 }
 
 // A job can be running while its health still reports an earlier failure,
@@ -245,7 +249,7 @@ function alertIssues(job) {
     if (component === "repository" || !componentObserved(job, component)) continue
     var run = null
     if (entry.code === "last-run-failed") run = job.service ? job.service.lastRun : null
-    else if (entry.code === "integrity-attention") run = job.integrity ? job.integrity.lastRun : null
+    else if (entry.code === "integrity-failed") run = job.integrity ? job.integrity.lastRun : null
     var runId = run ? String(run.invocationId || run.finishedAt || "") : ""
     alerts.push({ key: [job.id, entry.code, runId].join("|"), issue: entry })
   }
@@ -275,7 +279,12 @@ function nextAlerts(previous, jobs, degraded) {
       known[alerts[a].key] = id
       if (!previous[alerts[a].key]) fresh.push(alerts[a])
     }
-    if (fresh.length > 0) notices.push(alertCommand(job, fresh))
+    // Integrity problems notify apart, so each notification opens its own journal.
+    var integrity = fresh.filter(function(alert) { return alertComponent(alert.issue.code) === "integrity" })
+    var others = fresh.filter(function(alert) { return integrity.indexOf(alert) === -1 })
+    if (others.length > 0) notices.push(alertCommand(job, others, backupUnit(job)))
+    if (integrity.length > 0)
+      notices.push(alertCommand(job, integrity, serviceUnit(job.integrity ? job.integrity.unit : "")))
   }
   if (degraded) {
     for (key in previous) {
@@ -285,7 +294,7 @@ function nextAlerts(previous, jobs, degraded) {
   return { known: known, notices: notices }
 }
 
-function alertCommand(job, alerts) {
+function alertCommand(job, alerts, unit) {
   var messages = []
   for (var i = 0; i < alerts.length; i++)
     messages.push(String(alerts[i].issue.message || job.statusText || "Open the Restic panel for details"))
@@ -295,7 +304,6 @@ function alertCommand(job, alerts) {
     // Notification bodies are StyledText, summaries are plain.
     notificationText(escapeMarkup(messages.join("\n")))
   ]
-  var unit = backupUnit(job)
   if (unit !== "")
     command.push("--exec", "uwsm-app", "--", "xdg-terminal-exec",
       "journalctl", "--user", "--unit", unit, "--pager-end")

@@ -2387,6 +2387,8 @@ def evaluate_integrity(
     )
     last_run = service.get("lastRun")
     last_success = service.get("lastSuccessAt")
+    # Each problem has its own code, so fixing one cannot hide the next.
+    issue_code = ""
     if not service.get("available"):
         status = "unknown"
         status_text = "Integrity-check service status is unavailable"
@@ -2396,12 +2398,15 @@ def evaluate_integrity(
     elif service.get("available") and service.get("loadState") != "loaded":
         status = "attention"
         status_text = "Integrity-check service is not loaded"
+        issue_code = "integrity-not-loaded"
     elif service.get("remainsActive"):
         status = "attention"
         status_text = REMAINS_ACTIVE.format("Integrity-check service")
+        issue_code = "integrity-remains-active"
     elif last_run and last_run.get("result") == "failed":
         status = "attention"
         status_text = last_run.get("message") or "Last integrity check failed"
+        issue_code = "integrity-failed"
     elif timer and not timer.get("available"):
         status = "unknown"
         status_text = "Integrity-check timer status is unavailable"
@@ -2412,18 +2417,22 @@ def evaluate_integrity(
     ):
         status = "attention"
         status_text = "Integrity-check timer needs attention"
+        issue_code = "integrity-timer"
     elif not last_success:
         status = "unknown"
         status_text = "No completed integrity check"
     elif (age_hours(last_success, now) or 0) > job["checkMaxAgeHours"]:
         status = "attention"
         status_text = "Integrity check is overdue"
+        issue_code = "integrity-overdue"
     else:
         status = "healthy"
         status_text = "Last integrity check passed"
     return {
         "status": status,
         "statusText": status_text,
+        "issueCode": issue_code,
+        "unit": job["checkService"],
         "lastRun": last_run,
         "lastSuccessAt": last_success,
         "timer": timer,
@@ -2511,7 +2520,7 @@ def evaluate_job(
         issues.append(issue("repository-no-snapshots", "Last run succeeded, but no snapshots match this job"))
 
     if integrity["status"] == "attention":
-        issues.append(issue("integrity-attention", integrity["statusText"]))
+        issues.append(issue(integrity["issueCode"], integrity["statusText"]))
     elif integrity["status"] == "unknown":
         issues.append(issue("integrity-unknown", integrity["statusText"], "unknown"))
 
