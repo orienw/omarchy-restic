@@ -831,11 +831,17 @@ class ResticStatusTest(unittest.TestCase):
                 "export RESTIC_REPOSITORY=/srv/first",
                 "restic backup /home",
                 "export RESTIC_REPOSITORY=/srv/second",
+                "export RESTIC_REPOSITORY_FILE=/srv/second-file",
                 "restic copy --from-repo /srv/first",
             ],
-            "/srv/inline": ["RESTIC_REPOSITORY=/srv/inline restic backup /home"],
+            # The unit's own setting, then an offsite copy.
+            "/srv/unit": ["restic backup /home", "export RESTIC_REPOSITORY=/srv/offsite", "restic copy"],
+            "/srv/inline": ["RESTIC_REPOSITORY=/srv/inline restic backup /home", "export RESTIC_REPOSITORY_FILE=/srv/later"],
             # A function defined above the settings it runs with.
             "/srv/later": ["backup() {", "  restic backup /home", "}", "export RESTIC_REPOSITORY=/srv/later", "backup"],
+            "/srv/function": [
+                "function backup {", "  restic backup /home", "}", "export RESTIC_REPOSITORY=/srv/function", "backup",
+            ],
         }
         for expected, lines in scripts.items():
             with self.subTest(expected=expected):

@@ -84,6 +84,9 @@ AUTHORIZATION = re.compile(
 BEARER_TOKEN = re.compile(
     r"(?i)\b(?P<scheme>bearer)\s+(?P<value>[A-Za-z0-9._~+/=-]+)"
 )
+FUNCTION_HEADER = re.compile(
+    r"^\s*(?:function\s+[^\s(){}]+(?:\s*\(\s*\))?|[A-Za-z_][A-Za-z0-9_-]*\s*\(\s*\))\s*\{?\s*$"
+)
 SHELL_PARAMETER = re.compile(r"\$\{([^{}]+)\}")
 SHELL_VARIABLE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 SHELL_ASSIGNMENT = re.compile(
@@ -720,8 +723,8 @@ def parse_assignments(text: str, variables: dict[str, str]) -> set[str]:
 
 
 # A script runs in order, so an assignment after the backup command cannot
-# change it, unless nothing assigned that variable before it, as when the
-# backup is in a function defined above its settings.
+# change it, unless the backup is in a function, which runs where it is
+# called. There a later assignment counts if nothing set it before.
 def parse_script_assignments(text: str, variables: dict[str, str]) -> None:
     lines = text.replace("\\\n", " ").split("\n")
     end = next((
@@ -730,6 +733,14 @@ def parse_script_assignments(text: str, variables: dict[str, str]) -> None:
         if any(backup_command_segment(tokens) for tokens in shell_command_segments(line))
     ), len(lines))
     earlier = parse_assignments("\n".join(lines[:end]), variables)
+    in_function = False
+    for line in lines[:end]:
+        if FUNCTION_HEADER.match(line):
+            in_function = True
+        elif line.lstrip().startswith("}"):
+            in_function = False
+    if not in_function:
+        return
     later = dict(variables)
     for name in parse_assignments("\n".join(lines[end:]), later) - earlier:
         if name in later:
