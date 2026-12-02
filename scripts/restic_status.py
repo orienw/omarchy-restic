@@ -1078,22 +1078,19 @@ def shell_operand(tokens: list[str]) -> tuple[str, str] | None:
 
     while index < len(tokens):
         token = tokens[index]
+        if token == "--":
+            return ("script", tokens[index + 1]) if index + 1 < len(tokens) else None
         if token.startswith("--"):
             option = token.split("=", 1)[0]
             index += 1
             if option in SHELL_OPTIONS_WITH_VALUE and "=" not in token:
                 index += 1
             continue
-        if token.startswith("-") and token != "-":
-            index += 1
-            if "c" in token[1:]:
+        if token[:1] in "-+" and token not in {"-", "+"}:
+            # Each o or O in a cluster like -euo takes the next argument.
+            index += 1 + sum(character in "oO" for character in token[1:])
+            if token[0] == "-" and "c" in token[1:]:
                 return ("command", " ".join(tokens[index:])) if index < len(tokens) else None
-            # -o and -O take a value, also at the end of a cluster like -euo.
-            if token[-1] in "oO":
-                index += 1
-            continue
-        if token.startswith("+") and token != "+":
-            index += 2 if token[-1] in "oO" else 1
             continue
         return ("script", token)
     return None
