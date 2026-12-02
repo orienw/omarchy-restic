@@ -2503,6 +2503,12 @@ def evaluate_job(
     if repository["status"] in {"unavailable", "stale"}:
         message = repository.get("error") or "Repository metadata is unavailable"
         issues.append(issue("repository-" + repository["status"], message))
+    elif repository["status"] in {"ready", "partial"} and not repository.get("snapshotCount") and (
+        last_run and last_run.get("result") == "success"
+    ):
+        # A successful backup always leaves a snapshot, so the job is likely
+        # looking at the wrong repository or tag.
+        issues.append(issue("repository-no-snapshots", "Last run succeeded, but no snapshots match this job"))
 
     if integrity["status"] == "attention":
         issues.append(issue("integrity-attention", integrity["statusText"]))

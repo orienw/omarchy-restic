@@ -72,7 +72,9 @@ class FakeRunner:
         exit_status: int = 0,
         service_type: str = "oneshot",
         remain_after_exit: bool = False,
+        no_snapshots: bool = False,
     ):
+        self.no_snapshots = no_snapshots
         self.active = active
         self.remain_after_exit = remain_after_exit
         self.failed = failed
@@ -220,6 +222,8 @@ class FakeRunner:
     def _snapshots(self):
         if self.restic_error:
             return subprocess.CompletedProcess([], self.restic_error, "", "repository unavailable")
+        if self.no_snapshots:
+            return subprocess.CompletedProcess([], 0, "[]", "")
         snapshots = [
             {
                 "id": "a" * 64,
@@ -2111,6 +2115,17 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(job["status"], "unknown")
         self.assertEqual(job["repository"]["status"], "ready")
         self.assertTrue(all(issue["severity"] == "unknown" for issue in job["issues"]))
+
+    def test_a_successful_run_without_matching_snapshots_needs_attention(self):
+        report = self.collect(FakeRunner(no_snapshots=True))
+        job = report["jobs"][0]
+
+        self.assertEqual(report["overallStatus"], "attention")
+        self.assertEqual(job["statusText"], "Last run succeeded, but no snapshots match this job")
+        self.assertEqual([entry["code"] for entry in job["issues"]], ["repository-no-snapshots"])
+
+        failed = self.collect(FakeRunner(no_snapshots=True, failed=True), force=True)["jobs"][0]
+        self.assertNotIn("repository-no-snapshots", [entry["code"] for entry in failed["issues"]])
 
     def test_a_unit_that_stays_active_after_its_run_needs_attention(self):
         config = json.loads(self.config.read_text(encoding="utf-8"))
