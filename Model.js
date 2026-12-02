@@ -204,8 +204,10 @@ function activeCount(jobs) {
   return (Array.isArray(jobs) ? jobs : []).filter(serviceActive).length
 }
 
+// A unit that stays active after its run cannot be started again.
 function canBackUp(job) {
   return backupUnit(job) !== "" && job.status !== "running" && !serviceActive(job)
+    && job.service.activeState !== "active"
 }
 
 function alertComponent(code) {

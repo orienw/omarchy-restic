@@ -52,6 +52,7 @@ UNIT_RESULT_MESSAGES = {
     "oom-kill": "{} ran out of memory",
     "watchdog": "{} stopped responding",
 }
+REMAINS_ACTIVE = "{} stays active after each run, so its timer cannot start it again"
 # Results that come from the main process ending. Others, such as
 # start-limit-hit, mean no process ran, so any exit status is left over from
 # an earlier run.
@@ -1442,7 +1443,10 @@ def service_state(unit: str, runner: Runner, timeout: int) -> dict[str, Any]:
         "finishedAt": iso_from_systemd_timestamp(props.get("ExecMainExitTimestamp")),
         "stateChangedAt": iso_from_systemd_timestamp(props.get("StateChangeTimestamp")),
         "invocationId": props.get("InvocationID", ""),
-        "active": active_state in {"active", "activating", "reloading"},
+        # With RemainAfterExit=yes a finished run leaves the unit active, which
+        # no timer or start request can run again until it is stopped.
+        "active": active_state in {"active", "activating", "reloading"} and props.get("SubState") != "exited",
+        "remainsActive": active_state == "active" and props.get("SubState") == "exited",
     }
 
 
@@ -2392,6 +2396,9 @@ def evaluate_integrity(
     elif service.get("available") and service.get("loadState") != "loaded":
         status = "attention"
         status_text = "Integrity-check service is not loaded"
+    elif service.get("remainsActive"):
+        status = "attention"
+        status_text = REMAINS_ACTIVE.format("Integrity-check service")
     elif last_run and last_run.get("result") == "failed":
         status = "attention"
         status_text = last_run.get("message") or "Last integrity check failed"
@@ -2458,6 +2465,8 @@ def evaluate_job(
         issues.append(issue("service-unavailable", "Systemd service status is unavailable", "unknown"))
     elif not service.get("historyAvailable") and not service.get("lastRun") and not service.get("active"):
         issues.append(issue("run-history-unavailable", "Run history is unavailable", "unknown"))
+    if service.get("remainsActive"):
+        issues.append(issue("service-remains-active", REMAINS_ACTIVE.format("Service"), "critical"))
 
     if timer.get("available"):
         if timer.get("loadState") != "loaded":

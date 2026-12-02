@@ -71,8 +71,10 @@ class FakeRunner:
         calendar: str = "daily UTC",
         exit_status: int = 0,
         service_type: str = "oneshot",
+        remain_after_exit: bool = False,
     ):
         self.active = active
+        self.remain_after_exit = remain_after_exit
         self.failed = failed
         self.exit_status = exit_status
         self.service_type = service_type
@@ -145,8 +147,8 @@ class FakeRunner:
         output = "\n".join([
             "LoadState=loaded",
             f"Type={self.service_type}",
-            f"ActiveState={'active' if self.active else 'inactive'}",
-            f"SubState={'running' if self.active else 'dead'}",
+            f"ActiveState={'active' if self.active or self.remain_after_exit else 'inactive'}",
+            f"SubState={'running' if self.active else 'exited' if self.remain_after_exit else 'dead'}",
             f"Result={'exit-code' if self.failed else 'success'}",
             "ExecMainCode=1",
             f"ExecMainStatus={1 if self.failed else 0}",
@@ -2109,6 +2111,22 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(job["status"], "unknown")
         self.assertEqual(job["repository"]["status"], "ready")
         self.assertTrue(all(issue["severity"] == "unknown" for issue in job["issues"]))
+
+    def test_a_unit_that_stays_active_after_its_run_needs_attention(self):
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config["jobs"][0].update({"checkService": "restic-home-check.service", "checkTimer": "restic-home-check.timer"})
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+
+        report = self.collect(FakeRunner(remain_after_exit=True))
+        job = report["jobs"][0]
+
+        self.assertEqual(report["overallStatus"], "attention")
+        self.assertFalse(job["service"]["active"])
+        self.assertEqual(job["service"]["lastRun"]["result"], "success")
+        self.assertEqual(job["statusText"], "Service stays active after each run, so its timer cannot start it again")
+        self.assertEqual(job["repository"]["status"], "ready")
+        self.assertEqual(job["integrity"]["status"], "attention")
+        self.assertIn("Integrity-check service stays active", job["integrity"]["statusText"])
 
     def test_configured_integrity_service_is_reported_separately(self):
         config = json.loads(self.config.read_text(encoding="utf-8"))
