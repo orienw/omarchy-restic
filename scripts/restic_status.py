@@ -1065,16 +1065,25 @@ def shell_command_argument(tokens: list[str]) -> str | None:
     return operand[1] if operand and operand[0] == "command" else None
 
 
+# A backup that writes a snapshot, from the restic command on. A dry run does not.
+def snapshot_backup(tokens: list[str]) -> list[str] | None:
+    if restic_subcommand(tokens) != "backup":
+        return None
+    segment = tokens[command_index(tokens):]
+    options = segment[:segment.index("--")] if "--" in segment else segment
+    return None if {"-n", "--dry-run", "--dry-run=true"} & set(options) else segment
+
+
 def backup_command_segment(tokens: list[str]) -> list[str] | None:
-    if restic_subcommand(tokens) == "backup":
-        return tokens[command_index(tokens):]
+    if segment := snapshot_backup(tokens):
+        return segment
     command = shell_command_argument(tokens)
     if command is None:
         return None
     return next((
-        nested[command_index(nested):]
+        segment
         for nested in shell_command_segments(command)
-        if restic_subcommand(nested) == "backup"
+        if (segment := snapshot_backup(nested))
     ), None)
 
 
