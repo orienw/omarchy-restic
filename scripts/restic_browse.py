@@ -322,6 +322,8 @@ def parser() -> argparse.ArgumentParser:
     restoring.add_argument("--snapshot-time", default="")
     restoring.add_argument("--path", required=True)
     restoring.add_argument("--target-root", required=True, type=status.expanded_path)
+    # Still sent by a panel loaded before an update, until the shell restarts.
+    restoring.add_argument("--type", help=argparse.SUPPRESS)
     return result
 
 

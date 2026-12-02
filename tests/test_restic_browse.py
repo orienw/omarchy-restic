@@ -216,6 +216,13 @@ class ResticBrowseTest(unittest.TestCase):
         self.assertEqual(args.config.name, "-jobs.json")
         self.assertEqual(args.target_root.name, "-Restored")
 
+    def test_restores_from_a_panel_loaded_before_an_update_still_parse(self):
+        args = restic_browse.parser().parse_args([
+            "restore", "--config=jobs.json", "--job=home", f"--snapshot={SNAPSHOT}",
+            "--path=/home/test/Documents", "--type=dir", "--target-root=Restored",
+        ])
+        self.assertEqual(args.path, "/home/test/Documents")
+
     def test_directory_listing_keeps_only_direct_children_with_folders_first(self):
         runner = ListRunner("\n".join([
             json.dumps({"struct_type": "snapshot", "id": SNAPSHOT}),
