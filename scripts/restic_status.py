@@ -134,6 +134,7 @@ RESTIC_GLOBAL_FLAGS_WITH_VALUE = {
     "--cache-dir",
     "--cacert",
     "--compression",
+    "--http-user-agent",
     "--key-hint",
     "--limit-download",
     "--limit-upload",
@@ -144,6 +145,7 @@ RESTIC_GLOBAL_FLAGS_WITH_VALUE = {
     "--repo",
     "--repository-file",
     "--retry-lock",
+    "--stuck-request-timeout",
     "--tls-client-cert",
     "-o",
     "-p",
@@ -152,6 +154,7 @@ RESTIC_GLOBAL_FLAGS_WITH_VALUE = {
 RESTIC_GLOBAL_BOOLEAN_FLAGS = {
     "--cleanup-cache",
     "--help",
+    "--insecure-no-password",
     "--insecure-tls",
     "--json",
     "--no-cache",

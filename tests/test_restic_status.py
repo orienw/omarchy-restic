@@ -1035,6 +1035,9 @@ class ResticStatusTest(unittest.TestCase):
             ("", "systemd-inhibit --what=sleep restic backup /home", True),
             ("", "systemd-inhibit --what sleep restic backup /home", True),
             ("", "restic --verbose=2 backup /home", True),
+            ("", "restic --stuck-request-timeout 10m backup /home", True),
+            ("", "restic --http-user-agent agent backup /home", True),
+            ("", "restic --insecure-no-password backup /home", True),
             (prune, "", False),
             ("", "# restic backup\n/usr/bin/restic prune", False),
             (
