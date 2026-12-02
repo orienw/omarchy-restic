@@ -191,7 +191,7 @@ function findJob(jobs, jobId) {
 
 function backupUnit(job) {
   var unit = job && job.service ? String(job.service.unit || "") : ""
-  return /^[A-Za-z0-9_.:@-]+\.service$/.test(unit) ? unit : ""
+  return /^(?:[A-Za-z0-9_.:@-]|\\x[0-9a-f]{2})+\.service$/.test(unit) ? unit : ""
 }
 
 // A job can be running while its health still reports an earlier failure,

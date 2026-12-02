@@ -57,7 +57,8 @@ UNIT_RESULT_MESSAGES = {
 # an earlier run.
 PROCESS_RESULTS = {"", "exit-code", "signal", "core-dump"}
 
-UNIT_PATTERN = re.compile(r"^[A-Za-z0-9_.:@-]+\.(?:service|timer)$")
+# systemd-escape writes other characters, such as spaces, as \xHH.
+UNIT_PATTERN = re.compile(r"^(?:[A-Za-z0-9_.:@-]|\\x[0-9a-f]{2})+\.(?:service|timer)$")
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 URI_USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]+@", re.IGNORECASE)
 ASSIGNMENT_KEY = re.compile(

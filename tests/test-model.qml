@@ -171,7 +171,8 @@ ShellRoot {
       var backupJobs = [
         { id: "home", status: "healthy", service: { unit: "restic-home.service", active: false } },
         { id: "busy", status: "running", service: { unit: "restic-busy.service", active: true } },
-        { id: "bad", status: "healthy", service: { unit: "--now evil.service" } }
+        { id: "bad", status: "healthy", service: { unit: "--now evil.service" } },
+        { id: "escaped", status: "healthy", service: { unit: "restic@home\\x20docs.service", active: false } }
       ]
       if (Model.findJob(backupJobs, "busy") !== backupJobs[1] || Model.findJob(backupJobs, "missing") !== null) {
         root.fail("job lookup did not match by id")
@@ -183,6 +184,10 @@ ShellRoot {
       }
       if (Model.backupUnit(backupJobs[2]) !== "" || Model.canBackUp(backupJobs[2])) {
         root.fail("an invalid unit name was accepted for a backup start")
+        return
+      }
+      if (Model.backupUnit(backupJobs[3]) !== "restic@home\\x20docs.service") {
+        root.fail("a systemd-escaped unit name was rejected for a backup start")
         return
       }
       var alertsFor = function(previous, jobs, degraded) {

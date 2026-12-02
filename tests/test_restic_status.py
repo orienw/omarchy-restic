@@ -528,6 +528,7 @@ class ResticStatusTest(unittest.TestCase):
         listings = [
             "backup@.timer disabled enabled\nbackup.timer enabled enabled\n",
             "backup@home.timer loaded active waiting Home backup\n"
+            "backup@home\\x20docs.timer loaded active waiting Home docs backup\n"
             "backup.timer loaded active waiting Backup\n"
             "failed.timer loaded failed failed Failed timer\n"
             "missing.timer not-found inactive dead Missing timer\n",
@@ -536,7 +537,9 @@ class ResticStatusTest(unittest.TestCase):
             subprocess.CompletedProcess([], 0, output, "") for output in listings
         ]) as run:
             timers = restic_status.list_user_timers(runner, 30)
-        self.assertEqual(timers, ["backup.timer", "backup@home.timer", "failed.timer", "missing.timer"])
+        self.assertEqual(timers, [
+            "backup.timer", "backup@home.timer", "backup@home\\x20docs.timer", "failed.timer", "missing.timer",
+        ])
         self.assertEqual(run.call_args_list[1].args[0], [
             "systemctl", "--user", "list-units", "--all", "--plain", "--type=timer", "--no-legend", "--no-pager",
         ])
