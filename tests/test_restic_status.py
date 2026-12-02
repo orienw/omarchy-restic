@@ -1093,6 +1093,7 @@ class ResticStatusTest(unittest.TestCase):
             ("", "/bin/bash -c 'restic backup /home'", True),
             ("", "/bin/bash -lc 'exec nice -n19 restic backup /home'", True),
             ("", "/bin/bash -O extglob -c 'restic backup /home'", True),
+            ("", "/bin/bash -euo pipefail -c 'restic backup /home'", True),
             ("", "nice -n19 restic backup /home", True),
             ("", "nice -n 19 restic backup /home", True),
             ("", "ionice -c3 restic backup /home", True),
@@ -1269,6 +1270,7 @@ class ResticStatusTest(unittest.TestCase):
             f"/bin/sh -c cd /home && {script}",
             f"/bin/sh -c if [ -d /tmp ]; then {script}; fi",
             f"/bin/bash -o pipefail {script}",
+            f"/bin/bash -euo pipefail {script}",
         ):
             with self.subTest(argv=argv):
                 self.assertEqual(restic_status.wrapper_text("/bin/sh", argv), script.read_text())

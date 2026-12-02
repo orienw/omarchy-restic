@@ -236,7 +236,7 @@ COMMAND_WRAPPERS = {
     ),
 }
 SHELL_INTERPRETERS = {"ash", "bash", "dash", "ksh", "sh", "zsh"}
-SHELL_OPTIONS_WITH_VALUE = {"-O", "+O", "-o", "+o", "--init-file", "--rcfile"}
+SHELL_OPTIONS_WITH_VALUE = {"--init-file", "--rcfile"}
 
 
 class ConfigError(ValueError):
@@ -1076,11 +1076,12 @@ def shell_operand(tokens: list[str]) -> tuple[str, str] | None:
             index += 1
             if "c" in token[1:]:
                 return ("command", " ".join(tokens[index:])) if index < len(tokens) else None
-            if token in SHELL_OPTIONS_WITH_VALUE:
+            # -o and -O take a value, also at the end of a cluster like -euo.
+            if token[-1] in "oO":
                 index += 1
             continue
         if token.startswith("+") and token != "+":
-            index += 2 if token in SHELL_OPTIONS_WITH_VALUE else 1
+            index += 2 if token[-1] in "oO" else 1
             continue
         return ("script", token)
     return None
