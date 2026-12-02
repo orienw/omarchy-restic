@@ -43,7 +43,7 @@ Browsing and restoring add `restic ls --json` and `restic restore`.
 
 Discovery inspects effective user-unit properties, including drop-ins, and reads referenced environment files and local wrapper scripts as plain text. It never sources them. Environment files override unit environment settings in their declared order.
 
-Repository commands use normal restic locking and are deferred while the matching service is active. The lock protects the race if a job starts between checks. Successful metadata is cached for later display and refreshed after each completed backup run. After a failed refresh, the plugin waits one repository refresh interval before trying again, unless a refresh is forced. Cache directories use mode `0700`, cache files use mode `0600`, and restic gets a private cache directory under the plugin cache.
+Repository commands use normal restic locking. Automatic metadata refreshes are deferred while the matching service is active, and the lock protects the race if a job starts between checks. Browsing and restoring do not wait, because restic lets them share the repository with a running backup. Successful metadata is cached for later display and refreshed after each completed backup run. After a failed refresh, the plugin waits one repository refresh interval before trying again, unless a refresh is forced. Cache directories use mode `0700`, cache files use mode `0600`, and restic gets a private cache directory under the plugin cache.
 
 **Restore** writes only into a new folder it creates under `~/Restored`. It never restores over your current files, and it never reuses a folder, so an earlier restore is never overwritten either.
 
@@ -168,7 +168,7 @@ omarchy bar set io.github.orienw.restic restoreDirectory '~/Recovered'
 
 ## Notifications
 
-When a job fails, falls overdue, loses its timer, or fails its integrity check, the plugin sends one desktop notification. Clicking it opens the journal of the service with the problem, the backup or its integrity check, in a terminal. Each problem notifies on its own, so an open schedule problem never hides a later failed run. It notifies again for each new failed run, or when a fixed job breaks again, but not on every refresh while a job stays broken, and not when systemd briefly fails to answer. Restarting the shell notifies about problems that are still open.
+When a job fails, falls overdue, has its timer disabled, masked, or stopped, or fails its integrity check, the plugin sends one desktop notification. Clicking it opens the journal of the service with the problem, the backup or its integrity check, in a terminal. Each problem notifies on its own, so an open schedule problem never hides a later failed run. It notifies again for each new failed run, or when a fixed job breaks again, but not on every refresh while a job stays broken, and not when systemd briefly fails to answer. Restarting the shell notifies about problems that are still open. A discovered job whose timer unit is deleted is no longer discovered, so its card leaves the panel without a notification. List it in `jobs.json` to keep watching it.
 
 A repository that is temporarily unreachable, such as a NAS while you are away from home, does not notify. It still shows in the bar and panel.
 

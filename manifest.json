@@ -49,7 +49,7 @@
         "key": "repositoryRefreshMinutes",
         "type": "integer",
         "label": "Repository refresh interval (minutes)",
-        "description": "Repository commands use normal restic locking and are deferred while the matching service is active.",
+        "description": "Refreshes use normal restic locking and wait while the matching backup is running.",
         "min": 1,
         "max": 1440,
         "step": 5,
