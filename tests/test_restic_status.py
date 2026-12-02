@@ -1182,6 +1182,23 @@ class ResticStatusTest(unittest.TestCase):
 
         read_script.assert_not_called()
 
+    def test_shell_wrappers_are_found_after_options_and_setup_commands(self):
+        script = self.discovery_script()
+        # systemctl show prints argv unquoted, joined with spaces.
+        for argv in (
+            f"/bin/sh -c {script}",
+            f"/bin/sh -c set -e; {script}",
+            f"/bin/sh -c cd /home && {script}",
+            f"/bin/sh -c if [ -d /tmp ]; then {script}; fi",
+            f"/bin/bash -o pipefail {script}",
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(restic_status.wrapper_text("/bin/sh", argv), script.read_text())
+
+        self.assertEqual(
+            restic_status.wrapper_text("/bin/sh", "/bin/sh -c /usr/bin/true; restic backup /home"), ""
+        )
+
     def test_active_backup_defers_repository_refresh(self):
         self.collect(FakeRunner())
         runner = FakeRunner(active=True)

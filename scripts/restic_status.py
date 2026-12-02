@@ -882,12 +882,16 @@ def wrapper_text(exec_path: str, argv: str) -> str:
     index = command_index(tokens)
     if index is not None:
         candidates.append(tokens[index])
-        if Path(tokens[index]).name in SHELL_INTERPRETERS:
-            index += 1
-            while index < len(tokens) and tokens[index].startswith("-"):
-                index += 1
-            if index < len(tokens):
-                candidates.append(tokens[index])
+        operand = shell_operand(tokens)
+        if operand and operand[0] == "script":
+            candidates.append(operand[1])
+        elif operand:
+            # A shell command can run its wrapper after setup or guard commands.
+            candidates.extend(
+                nested[nested_index]
+                for nested in shell_command_segments(operand[1])
+                if (nested_index := command_index(nested)) is not None
+            )
 
     seen: set[Path] = set()
     for raw in candidates:
@@ -1024,7 +1028,8 @@ def restic_subcommand(tokens: list[str]) -> str | None:
     return None
 
 
-def shell_command_argument(tokens: list[str]) -> str | None:
+# What a shell invocation runs: ("command", text) for -c, else ("script", path).
+def shell_operand(tokens: list[str]) -> tuple[str, str] | None:
     index = command_index(tokens)
     if index is None or Path(tokens[index]).name not in SHELL_INTERPRETERS:
         return None
@@ -1041,15 +1046,20 @@ def shell_command_argument(tokens: list[str]) -> str | None:
         if token.startswith("-") and token != "-":
             index += 1
             if "c" in token[1:]:
-                return " ".join(tokens[index:]) if index < len(tokens) else None
+                return ("command", " ".join(tokens[index:])) if index < len(tokens) else None
             if token in SHELL_OPTIONS_WITH_VALUE:
                 index += 1
             continue
         if token.startswith("+") and token != "+":
             index += 2 if token in SHELL_OPTIONS_WITH_VALUE else 1
             continue
-        break
+        return ("script", token)
     return None
+
+
+def shell_command_argument(tokens: list[str]) -> str | None:
+    operand = shell_operand(tokens)
+    return operand[1] if operand and operand[0] == "command" else None
 
 
 def backup_command_segment(tokens: list[str]) -> list[str] | None:
