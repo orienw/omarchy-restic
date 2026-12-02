@@ -1113,7 +1113,12 @@ def snapshot_backup(tokens: list[str]) -> tuple[list[str], list[str]] | None:
     options = segment[:segment.index("--")] if "--" in segment else segment
     if {"-n", "--dry-run", "--dry-run=true"} & set(options):
         return None
-    return [token for token in tokens[:index] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token)], segment
+    return leading_assignments(tokens), segment
+
+
+def leading_assignments(tokens: list[str]) -> list[str]:
+    index = command_index(tokens)
+    return [token for token in tokens[:index] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token)]
 
 
 def backup_command_segment(tokens: list[str]) -> tuple[list[str], list[str]] | None:
@@ -1122,11 +1127,9 @@ def backup_command_segment(tokens: list[str]) -> tuple[list[str], list[str]] | N
     command = shell_command_argument(tokens)
     if command is None:
         return None
-    return next((
-        segment
-        for nested in shell_command_segments(command)
-        if (segment := snapshot_backup(nested))
-    ), None)
+    found = next(filter(None, map(snapshot_backup, shell_command_segments(command))), None)
+    # Assignments in front of the shell reach the backup it runs.
+    return (leading_assignments(tokens) + found[0], found[1]) if found else None
 
 
 def restic_backup_invocation(exec_text: str, script_text: str) -> tuple[list[str], list[str]] | None:

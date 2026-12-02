@@ -822,8 +822,12 @@ class ResticStatusTest(unittest.TestCase):
 
     def test_discovery_reads_settings_as_the_backup_command_sees_them(self):
         unit = f"RESTIC_REPOSITORY=/srv/unit RESTIC_PASSWORD_FILE={self.password}"
-        job = self.discover("/usr/bin/env RESTIC_REPOSITORY=/srv/inline /usr/bin/restic backup /home", unit)
-        self.assertEqual(job["repository"], "/srv/inline")
+        for exec_start in (
+            "/usr/bin/env RESTIC_REPOSITORY=/srv/inline /usr/bin/restic backup /home",
+            "/usr/bin/env RESTIC_REPOSITORY=/srv/inline /bin/sh -c restic backup /home",
+        ):
+            with self.subTest(exec_start=exec_start):
+                self.assertEqual(self.discover(exec_start, unit)["repository"], "/srv/inline")
 
         script = self.root / "backup.sh"
         scripts = {
