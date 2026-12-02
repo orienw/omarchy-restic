@@ -918,33 +918,34 @@ def wrapper_text(exec_path: str, argv: str) -> str:
     except ValueError:
         tokens = []
 
-    candidates = [exec_path]
+    candidates = [(exec_path, False)]
     index = command_index(tokens)
     if index is not None:
-        candidates.append(tokens[index])
+        candidates.append((tokens[index], False))
         operand = shell_operand(tokens)
         if operand and operand[0] == "script":
-            candidates.append(operand[1])
+            candidates.append((operand[1], False))
         elif operand:
-            # A shell command can run its wrapper after setup or guard commands.
+            # A shell command can run its wrapper after setup or guard commands,
+            # and a guard may skip a command whose file does not exist.
             candidates.extend(
-                nested[nested_index]
+                (nested[nested_index], True)
                 for nested in shell_command_segments(operand[1])
                 if (nested_index := command_index(nested)) is not None
             )
 
+    texts = []
     seen: set[Path] = set()
-    for raw in candidates:
+    for raw, optional in candidates:
         if not raw.startswith("/"):
             continue
         path = Path(raw)
-        if path in seen or path.name == "restic":
+        if path in seen or path.name == "restic" or (optional and not path.exists()):
             continue
         seen.add(path)
-        text = read_wrapper_script(path)
-        if text:
-            return text
-    return ""
+        if text := read_wrapper_script(path):
+            texts.append(text)
+    return "\n".join(texts)
 
 
 def flag_value(tokens: list[str], flag: str, variables: dict[str, str]) -> str | None:

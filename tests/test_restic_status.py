@@ -1288,6 +1288,16 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(
             restic_status.wrapper_text("/bin/sh", "/bin/sh -c /usr/bin/true; restic backup /home"), ""
         )
+        check = self.root / "check-mount.sh"
+        check.write_text("#!/bin/sh\ntest -d /mnt\n")
+        missing = self.root / "missing-hook.sh"
+        for argv in (
+            f"/bin/sh -c {check} && {script}",
+            f"/bin/sh -c [ -x {missing} ] && {missing}; {script}",
+        ):
+            with self.subTest(argv=argv):
+                text = restic_status.wrapper_text("/bin/sh", argv)
+                self.assertTrue(restic_status.restic_backup_command("", text))
 
     def test_active_backup_defers_repository_refresh(self):
         self.collect(FakeRunner())
