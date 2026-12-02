@@ -1411,6 +1411,7 @@ def service_state(unit: str, runner: Runner, timeout: int) -> dict[str, Any]:
             "ExecMainExitTimestamp",
             "StateChangeTimestamp",
             "InvocationID",
+            "SuccessExitStatus",
         ],
         runner,
         timeout,
@@ -1443,6 +1444,7 @@ def service_state(unit: str, runner: Runner, timeout: int) -> dict[str, Any]:
         "finishedAt": iso_from_systemd_timestamp(props.get("ExecMainExitTimestamp")),
         "stateChangedAt": iso_from_systemd_timestamp(props.get("StateChangeTimestamp")),
         "invocationId": props.get("InvocationID", ""),
+        "successExitStatuses": [int(value) for value in props.get("SuccessExitStatus", "").split() if value.isdigit()],
         # With RemainAfterExit=yes a finished run leaves the unit active, which
         # no timer or start request can run again until it is stopped.
         "active": active_state in {"active", "activating", "reloading"} and props.get("SubState") != "exited",
@@ -1766,6 +1768,9 @@ def fallback_run_from_systemd(state: dict[str, Any]) -> dict[str, Any] | None:
 
     result = str(state.get("result") or "")
     exit_status = state.get("exitStatus", 0)
+    # SuccessExitStatus= makes systemd count these exits as success too.
+    if state.get("exitCode") == "1" and exit_status in state.get("successExitStatuses", []):
+        exit_status = 0
     successful = (
         state.get("activeState") != "failed"
         and result in {"", "success"}

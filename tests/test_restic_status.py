@@ -73,8 +73,10 @@ class FakeRunner:
         service_type: str = "oneshot",
         remain_after_exit: bool = False,
         no_snapshots: bool = False,
+        success_exit_status: str = "",
     ):
         self.no_snapshots = no_snapshots
+        self.success_exit_status = success_exit_status
         self.active = active
         self.remain_after_exit = remain_after_exit
         self.failed = failed
@@ -153,7 +155,8 @@ class FakeRunner:
             f"SubState={'running' if self.active else 'exited' if self.remain_after_exit else 'dead'}",
             f"Result={'exit-code' if self.failed else 'success'}",
             "ExecMainCode=1",
-            f"ExecMainStatus={1 if self.failed else 0}",
+            f"ExecMainStatus={1 if self.failed else 3 if self.success_exit_status else 0}",
+            f"SuccessExitStatus={self.success_exit_status}",
             f"ExecMainStartTimestamp={start_timestamp}",
             f"ExecMainExitTimestamp={exit_timestamp}",
         ])
@@ -1554,6 +1557,16 @@ class ResticStatusTest(unittest.TestCase):
         with patch.object(restic_status, "service_state", return_value=state):
             job = self.collect(FakeRunner())["jobs"][0]
         self.assertEqual(job["status"], "attention")
+
+    def test_exits_the_unit_counts_as_success_are_successful_runs(self):
+        job = self.collect(FakeRunner(success_exit_status="3"))["jobs"][0]
+        self.assertEqual(job["status"], "healthy")
+        self.assertEqual(job["service"]["lastRun"]["result"], "success")
+
+        # Result=success with an unlisted exit status is a reset failure.
+        other = self.collect(FakeRunner(success_exit_status="1 2"), force=True)["jobs"][0]
+        self.assertEqual(other["service"]["lastRun"]["result"], "failed")
+        self.assertEqual(other["statusText"], "Last run exited with status 3")
 
     def test_reset_failed_state_keeps_the_failed_invocation_timestamps(self):
         state = {

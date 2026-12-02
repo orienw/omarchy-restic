@@ -19,7 +19,7 @@ Other restic plugins set up backups for you. This one adopts the setup you alrea
 - A desktop notification when a job needs attention
 - A snapshot browser that restores a file or folder into `~/Restored`
 
-Health follows completed systemd runs, not snapshot age. This matters when a backup uses `--skip-if-unchanged`, because a successful unchanged run intentionally creates no snapshot. A job whose run succeeded but whose repository holds no matching snapshot at all needs attention, because the first backup always creates one. That usually means it is reading the wrong repository or tag. If no run history survives, the timer's last trigger time is used instead.
+Health follows completed systemd runs, not snapshot age. A run that ends with a status the unit lists in `SuccessExitStatus=`, such as restic's 3 for unreadable files, counts as successful, the same as it does for systemd. This matters when a backup uses `--skip-if-unchanged`, because a successful unchanged run intentionally creates no snapshot. A job whose run succeeded but whose repository holds no matching snapshot at all needs attention, because the first backup always creates one. That usually means it is reading the wrong repository or tag. If no run history survives, the timer's last trigger time is used instead.
 
 If collection fails or status is older than two refresh intervals (at least two minutes), the bar reports unknown and the panel explains why. Previously collected job details remain visible.
 
