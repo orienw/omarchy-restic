@@ -59,6 +59,9 @@ PROCESS_RESULTS = {"", "exit-code", "signal", "core-dump"}
 
 # systemd-escape writes other characters, such as spaces, as \xHH.
 UNIT_PATTERN = re.compile(r"^(?:[A-Za-z0-9_.:@-]|\\x[0-9a-f]{2})+\.(?:service|timer)$")
+RESTIC_SOURCE_VARIABLES = {
+    "RESTIC_REPOSITORY_FILE", "RESTIC_REPOSITORY", "RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND",
+}
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 URI_USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]+@", re.IGNORECASE)
 ASSIGNMENT_KEY = re.compile(
@@ -701,14 +704,35 @@ def static_variables() -> dict[str, str]:
     return variables
 
 
-def parse_assignments(text: str, variables: dict[str, str]) -> None:
+# Returns every name assigned, including ones whose value is not static.
+def parse_assignments(text: str, variables: dict[str, str]) -> set[str]:
+    names = set()
     for line in text.replace("\\\n", " ").split("\n"):
         match = SHELL_ASSIGNMENT.match(line)
         if not match:
             continue
+        names.add(match.group(1))
         value = expand_static_value(match.group(2), variables)
         if value is not None:
             variables[match.group(1)] = value
+    return names
+
+
+# A script runs in order, so an assignment after the backup command cannot
+# change it, unless nothing assigned that variable before it, as when the
+# backup is in a function defined above its settings.
+def parse_script_assignments(text: str, variables: dict[str, str]) -> None:
+    lines = text.replace("\\\n", " ").split("\n")
+    end = next((
+        index
+        for index, line in enumerate(lines)
+        if any(backup_command_segment(tokens) for tokens in shell_command_segments(line))
+    ), len(lines))
+    earlier = parse_assignments("\n".join(lines[:end]), variables)
+    later = dict(variables)
+    for name in parse_assignments("\n".join(lines[end:]), later) - earlier:
+        if name in later:
+            variables[name] = later[name]
 
 
 ENVIRONMENT_FILE_ESCAPES = "\\\"$`"
@@ -1066,16 +1090,20 @@ def shell_command_argument(tokens: list[str]) -> str | None:
     return operand[1] if operand and operand[0] == "command" else None
 
 
-# A backup that writes a snapshot, from the restic command on. A dry run does not.
-def snapshot_backup(tokens: list[str]) -> list[str] | None:
+# A backup that writes a snapshot, as the assignments in front of the restic
+# command and the command itself. A dry run writes none.
+def snapshot_backup(tokens: list[str]) -> tuple[list[str], list[str]] | None:
     if restic_subcommand(tokens) != "backup":
         return None
-    segment = tokens[command_index(tokens):]
+    index = command_index(tokens)
+    segment = tokens[index:]
     options = segment[:segment.index("--")] if "--" in segment else segment
-    return None if {"-n", "--dry-run", "--dry-run=true"} & set(options) else segment
+    if {"-n", "--dry-run", "--dry-run=true"} & set(options):
+        return None
+    return [token for token in tokens[:index] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token)], segment
 
 
-def backup_command_segment(tokens: list[str]) -> list[str] | None:
+def backup_command_segment(tokens: list[str]) -> tuple[list[str], list[str]] | None:
     if segment := snapshot_backup(tokens):
         return segment
     command = shell_command_argument(tokens)
@@ -1088,7 +1116,7 @@ def backup_command_segment(tokens: list[str]) -> list[str] | None:
     ), None)
 
 
-def restic_backup_tokens(exec_text: str, script_text: str) -> list[str] | None:
+def restic_backup_invocation(exec_text: str, script_text: str) -> tuple[list[str], list[str]] | None:
     return next((
         segment
         for text in [argv for _, argv in exec_entries(exec_text)] + [script_text]
@@ -1098,7 +1126,7 @@ def restic_backup_tokens(exec_text: str, script_text: str) -> list[str] | None:
 
 
 def restic_backup_command(exec_text: str, script_text: str) -> bool:
-    return restic_backup_tokens(exec_text, script_text) is not None
+    return restic_backup_invocation(exec_text, script_text) is not None
 
 
 def discovered_name(description: str, service: str) -> str:
@@ -1217,16 +1245,17 @@ def discovered_source(
     file_variable: str,
     other_variable: str,
 ) -> tuple[str, str]:
-    # Flags on the restic command beat the unit's environment, which also
-    # carries the session's own RESTIC_* variables. Within each, the file
-    # wins over its alternative.
+    # Flags on the restic command beat the unit's environment, and the
+    # session's own RESTIC_* variables apply only to a job that declares
+    # neither. Within each, the file wins over its alternative.
     file = next((value for flag in file_flags if (value := flag_value(tokens, flag, variables))), "")
     other = "" if file else next(
         (value for flag in other_flags if (value := flag_value(tokens, flag, variables))), ""
     )
-    if not file and not other:
-        file = variables.get(file_variable, "")
-        other = "" if file else variables.get(other_variable, "")
+    for scope in (variables, os.environ):
+        if not file and not other:
+            file = scope.get(file_variable, "")
+            other = "" if file else scope.get(other_variable, "")
     return file, other
 
 
@@ -1254,16 +1283,20 @@ def discovered_job(
         for path, arguments in entries
         if (text := wrapper_text(path, arguments))
     )
-    backup_tokens = restic_backup_tokens(exec_text, script_text)
-    if backup_tokens is None:
+    invocation = restic_backup_invocation(exec_text, script_text)
+    if invocation is None:
         return None
+    inline_assignments, backup_tokens = invocation
 
-    variables = static_variables()
+    variables = {
+        name: value for name, value in static_variables().items() if name not in RESTIC_SOURCE_VARIABLES
+    }
     parse_environment(properties.get("Environment", ""), variables)
     environment_files = environment_file_paths(properties.get("EnvironmentFiles", ""), variables)
     for path in environment_files:
         parse_environment_file(read_static_text(path), variables)
-    parse_assignments(script_text, variables)
+    parse_script_assignments(script_text, variables)
+    parse_environment(shlex.join(inline_assignments), variables)
 
     repository, repository_location = discovered_source(
         backup_tokens, variables, ["--repository-file"], ["--repo", "-r"],

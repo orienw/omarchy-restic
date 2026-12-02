@@ -803,6 +803,48 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(job["passwordFile"], "")
         self.assertEqual(job["passwordCommand"], "service-secret")
 
+    def discover(self, exec_start: str, environment: str = "") -> dict:
+        properties = restic_status.parse_properties(
+            f"ExecStart={{ path={exec_start.split()[0]} ; argv[]={exec_start} ; ignore_errors=no ; }}\n"
+            f"Environment={environment}"
+        )
+        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
+            return restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+
+    def test_discovery_reads_settings_as_the_backup_command_sees_them(self):
+        unit = f"RESTIC_REPOSITORY=/srv/unit RESTIC_PASSWORD_FILE={self.password}"
+        job = self.discover("/usr/bin/env RESTIC_REPOSITORY=/srv/inline /usr/bin/restic backup /home", unit)
+        self.assertEqual(job["repository"], "/srv/inline")
+
+        script = self.root / "backup.sh"
+        scripts = {
+            "/srv/first": [
+                "export RESTIC_REPOSITORY=/srv/first",
+                "restic backup /home",
+                "export RESTIC_REPOSITORY=/srv/second",
+                "restic copy --from-repo /srv/first",
+            ],
+            "/srv/inline": ["RESTIC_REPOSITORY=/srv/inline restic backup /home"],
+            # A function defined above the settings it runs with.
+            "/srv/later": ["backup() {", "  restic backup /home", "}", "export RESTIC_REPOSITORY=/srv/later", "backup"],
+        }
+        for expected, lines in scripts.items():
+            with self.subTest(expected=expected):
+                script.write_text("\n".join(["#!/bin/bash", f"export RESTIC_PASSWORD_FILE={self.password}", *lines]))
+                job = self.discover(str(script), "RESTIC_REPOSITORY=/srv/unit")
+                self.assertEqual(job["repository"], expected)
+                self.assertEqual(job["discoveryError"], "")
+
+    def test_session_settings_apply_only_to_jobs_that_declare_none(self):
+        session = {"RESTIC_REPOSITORY_FILE": str(self.repository), "RESTIC_PASSWORD_COMMAND": "session-secret"}
+        with patch.dict(os.environ, session):
+            job = self.discover("/usr/bin/restic backup /home", "RESTIC_REPOSITORY=/srv/unit")
+
+        self.assertEqual(job["repositoryFile"], "")
+        self.assertEqual(job["repository"], "/srv/unit")
+        self.assertEqual(job["passwordFile"], "")
+        self.assertEqual(job["passwordCommand"], "session-secret")
+
     def test_discovery_reads_the_password_file_shorthand(self):
         properties = restic_status.parse_properties(
             f"ExecStart={{ path=/usr/bin/restic ; argv[]=/usr/bin/restic -r /srv/repo -p {self.password}"
