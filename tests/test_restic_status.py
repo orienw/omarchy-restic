@@ -893,6 +893,38 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(job["passwordFile"], str(self.password))
         self.assertEqual(job["passwordCommand"], "")
 
+    def test_attached_short_flags_override_the_environment_on_either_side_of_backup(self):
+        unit = "RESTIC_REPOSITORY=/srv/other RESTIC_PASSWORD_FILE=/other/password"
+        for options in ("-r/srv/repo -p/keys/pw", "-r=/srv/repo -p=/keys/pw", "-qr/srv/repo -vp/keys/pw"):
+            for args in (f"{options} backup", f"backup {options}"):
+                with self.subTest(args=args):
+                    job = self.discover(f"/usr/bin/restic {args} /home", unit)
+                    self.assertEqual(job["repository"], "/srv/repo")
+                    self.assertEqual(job["passwordFile"], "/keys/pw")
+
+    def test_repeated_tags_require_all_tags_on_the_same_snapshot(self):
+        script = self.discovery_script()
+        script.write_text(script.read_text().replace(
+            '"$RESTIC" backup', 'JOB_TAG=home\n"$RESTIC" backup --tag=shared,work --tag "$JOB_TAG"'
+        ))
+        config = self.root / "missing.json"
+        runner = DiscoveryRunner(script)
+        self.collect(runner, config_path=config)
+        for subcommand in ("snapshots", "stats"):
+            command = next(cmd for cmd, _ in runner.calls if subcommand in cmd)
+            self.assertEqual([arg for arg in command if arg.startswith("--tag")], ["--tag=shared,work,home,documents"])
+        [cached] = restic_status.load_discovery_cache(restic_status.discovery_cache_file(self.cache, config))
+        self.assertEqual(cached["tag"], "shared,work,home,documents")
+
+    def test_unresolved_flags_do_not_fall_back_to_another_repository_or_fewer_tags(self):
+        unit = "RESTIC_REPOSITORY=/srv/other RESTIC_PASSWORD_FILE=/keys/pw"
+        for options in ("-r$MISSING_RESTIC_TEST_REPO", "--tag shared --tag=$MISSING_RESTIC_TEST_TAG"):
+            with self.subTest(options=options):
+                job = self.discover(f"/usr/bin/restic backup {options} /home", unit)
+                with self.assertRaises(restic_status.RepositoryUnavailable):
+                    restic_status.restic_base(job, self.config, self.cache)
+                self.assertTrue(job["discoveryError"])
+
     def test_discovery_prefers_files_over_repository_url_and_password_command(self):
         environment = self.root / "restic.env"
         environment.write_text(
@@ -1122,6 +1154,10 @@ class ResticStatusTest(unittest.TestCase):
             ("", "restic --http-user-agent agent backup /home", True),
             ("", "restic --insecure-no-password backup /home", True),
             ("", "restic backup --dry-run=false /home", True),
+            ("", "restic backup -qn=false /home", True),
+            ("", "restic backup -n --dry-run=0 /home", True),
+            ("", "restic backup -en -Hname --exclude -n --tag --dry-run /home", True),
+            ("", "restic backup -rnas:/repo -p/new/password /home", True),
             ("", "restic backup /home -- -n", True),
             ("", "restic backup --dry-run /home\nrestic backup /home", True),
             (prune, "", False),
@@ -1135,6 +1171,13 @@ class ResticStatusTest(unittest.TestCase):
             ("", "/usr/bin/restic forget --tag backup", False),
             ("", "restic backup --dry-run /home", False),
             ("", "restic backup -n /home", False),
+            ("", "restic backup -qn /home", False),
+            ("", "restic backup -nx /home", False),
+            ("", "restic backup -n=true /home", False),
+            ("", "restic backup --dry-run=1 /home", False),
+            ("", "restic backup --dry-run=True /home", False),
+            ("", "restic backup --dry-run=false -n=T /home", False),
+            ("", "restic backup --help", False),
             ("", "/bin/bash -c 'restic backup -n /home'", False),
             ("", 'echo "restic backup"', False),
             ("", "/bin/bash -c 'restic prune --tag backup'", False),

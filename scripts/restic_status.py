@@ -141,7 +141,7 @@ SYSTEMD_TIMESPAN_SECONDS = {
     "y": 31557600,
 }
 
-RESTIC_GLOBAL_FLAGS_WITH_VALUE = {
+RESTIC_FLAGS_WITH_VALUE = {
     "--cache-dir",
     "--cacert",
     "--compression",
@@ -158,26 +158,36 @@ RESTIC_GLOBAL_FLAGS_WITH_VALUE = {
     "--retry-lock",
     "--stuck-request-timeout",
     "--tls-client-cert",
-    "-o",
-    "-p",
-    "-r",
+    "--exclude",
+    "--exclude-file",
+    "--exclude-if-present",
+    "--exclude-larger-than",
+    "--files-from",
+    "--files-from-raw",
+    "--files-from-verbatim",
+    "--group-by",
+    "--host",
+    "--iexclude",
+    "--iexclude-file",
+    "--parent",
+    "--read-concurrency",
+    "--stdin-filename",
+    "--tag",
+    "--time",
 }
-RESTIC_GLOBAL_BOOLEAN_FLAGS = {
-    "--cleanup-cache",
-    "--help",
-    "--insecure-no-password",
-    "--insecure-tls",
-    "--json",
-    "--no-cache",
-    "--no-extra-verify",
-    "--no-lock",
-    "--quiet",
-    "--verbose",
-    "--version",
-    "-h",
-    "-q",
-    "-v",
-    "-vv",
+RESTIC_SHORT_FLAGS = {
+    "e": "--exclude",
+    "f": "--force",
+    "g": "--group-by",
+    "h": "--help",
+    "H": "--host",
+    "n": "--dry-run",
+    "o": "--option",
+    "p": "--password-file",
+    "q": "--quiet",
+    "r": "--repo",
+    "v": "--verbose",
+    "x": "--one-file-system",
 }
 
 COMMAND_WRAPPERS = {
@@ -953,17 +963,6 @@ def wrapper_text(exec_path: str, argv: str) -> str:
     return "\n".join(texts)
 
 
-def flag_value(tokens: list[str], flag: str, variables: dict[str, str]) -> str | None:
-    for index, token in enumerate(tokens):
-        if token == "--":
-            break
-        if token == flag and index + 1 < len(tokens):
-            return expand_static_value(shlex.quote(tokens[index + 1]), variables)
-        if token.startswith(flag + "="):
-            return expand_static_value(shlex.quote(token[len(flag) + 1:]), variables)
-    return None
-
-
 def shell_command_segments(text: str) -> list[list[str]]:
     segments: list[list[str]] = []
     for line in text.replace("\\\n", " ").split("\n"):
@@ -1038,42 +1037,6 @@ def restic_command_token(value: str) -> bool:
     )
 
 
-def restic_subcommand(tokens: list[str]) -> str | None:
-    index = command_index(tokens)
-    if index is None or not restic_command_token(tokens[index]):
-        return None
-    index += 1
-
-    while index < len(tokens):
-        token = tokens[index]
-        if token == "--":
-            return tokens[index + 1] if index + 1 < len(tokens) else None
-        if token in RESTIC_GLOBAL_FLAGS_WITH_VALUE:
-            index += 2
-            continue
-        if any(
-            token.startswith(flag + "=")
-            for flag in RESTIC_GLOBAL_FLAGS_WITH_VALUE
-            if flag.startswith("--")
-        ):
-            index += 1
-            continue
-        if (
-            token in RESTIC_GLOBAL_BOOLEAN_FLAGS
-            or re.fullmatch(r"-v+", token)
-            or (
-                "=" in token
-                and token.split("=", 1)[0] in RESTIC_GLOBAL_BOOLEAN_FLAGS
-            )
-        ):
-            index += 1
-            continue
-        if token.startswith("-"):
-            return None
-        return token
-    return None
-
-
 # What a shell invocation runs: ("command", text) for -c, else ("script", path).
 def shell_operand(tokens: list[str]) -> tuple[str, str] | None:
     index = command_index(tokens)
@@ -1106,17 +1069,56 @@ def shell_command_argument(tokens: list[str]) -> str | None:
     return operand[1] if operand and operand[0] == "command" else None
 
 
-# A backup that writes a snapshot, as the assignments in front of the restic
-# command and the command itself. A dry run writes none.
-def snapshot_backup(tokens: list[str]) -> tuple[list[str], list[str]] | None:
-    if restic_subcommand(tokens) != "backup":
-        return None
+# Inline assignments, executable and flags for a backup that writes snapshots.
+BackupInvocation = tuple[list[str], str, dict[str, str]]
+
+
+def snapshot_backup(tokens: list[str]) -> BackupInvocation | None:
     index = command_index(tokens)
-    segment = tokens[index:]
-    options = segment[:segment.index("--")] if "--" in segment else segment
-    if {"-n", "--dry-run", "--dry-run=true"} & set(options):
+    if index is None or not restic_command_token(tokens[index]):
         return None
-    return leading_assignments(tokens), segment
+    args = iter(tokens[index + 1:])
+    backup = False
+    flags: dict[str, str] = {}
+    for token in args:
+        if token == "--":
+            backup = backup or next(args, None) == "backup"
+            break
+        if not token.startswith("-") or token == "-":
+            if not backup and token != "backup":
+                return None
+            backup = True
+            continue
+
+        if token.startswith("--"):
+            flag, separator, value = token.partition("=")
+            if not separator:
+                value = next(args, "") if flag in RESTIC_FLAGS_WITH_VALUE else "true"
+        else:
+            # A value-taking flag ends a cluster: -qr/path is -q -r /path.
+            for offset, letter in enumerate(token[1:], 2):
+                flag = RESTIC_SHORT_FLAGS.get(letter)
+                if not flag:
+                    return None
+                rest = token[offset:]
+                if rest.startswith("=") or flag in RESTIC_FLAGS_WITH_VALUE:
+                    value = rest.removeprefix("=") if rest else next(args, "")
+                    break
+                flags[flag] = "true"
+            else:
+                continue
+        # Backup adds every tag. One comma-separated filter requires all of
+        # them when listing snapshots, whereas repeated filters mean "or".
+        if flag == "--tag" and flags.get(flag):
+            value = flags[flag] + "," + value
+        flags[flag] = value
+
+    if not backup or any(
+        flags.get(flag, "").lower() in {"true", "t", "1"}
+        for flag in ("--dry-run", "--help", "--version")
+    ):
+        return None
+    return leading_assignments(tokens), tokens[index], flags
 
 
 def leading_assignments(tokens: list[str]) -> list[str]:
@@ -1124,7 +1126,7 @@ def leading_assignments(tokens: list[str]) -> list[str]:
     return [token for token in tokens[:index] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token)]
 
 
-def backup_command_segment(tokens: list[str]) -> tuple[list[str], list[str]] | None:
+def backup_command_segment(tokens: list[str]) -> BackupInvocation | None:
     if segment := snapshot_backup(tokens):
         return segment
     command = shell_command_argument(tokens)
@@ -1132,10 +1134,13 @@ def backup_command_segment(tokens: list[str]) -> tuple[list[str], list[str]] | N
         return None
     found = next(filter(None, map(snapshot_backup, shell_command_segments(command))), None)
     # Assignments in front of the shell reach the backup it runs.
-    return (leading_assignments(tokens) + found[0], found[1]) if found else None
+    if not found:
+        return None
+    assignments, executable, flags = found
+    return leading_assignments(tokens) + assignments, executable, flags
 
 
-def restic_backup_invocation(exec_text: str, script_text: str) -> tuple[list[str], list[str]] | None:
+def restic_backup_invocation(exec_text: str, script_text: str) -> BackupInvocation | None:
     return next((
         segment
         for text in [argv for _, argv in exec_entries(exec_text)] + [script_text]
@@ -1257,25 +1262,26 @@ def timer_services(timer: str, runner: Runner, timeout: int) -> list[str]:
 
 
 def discovered_source(
-    tokens: list[str],
+    flags: dict[str, str],
     variables: dict[str, str],
-    file_flags: list[str],
-    other_flags: list[str],
+    file_flag: str,
+    other_flag: str,
     file_variable: str,
     other_variable: str,
 ) -> tuple[str, str]:
     # Flags on the restic command beat the unit's environment, and the
     # session's own RESTIC_* variables apply only to a job that declares
     # neither. Within each, the file wins over its alternative.
-    file = next((value for flag in file_flags if (value := flag_value(tokens, flag, variables))), "")
-    other = "" if file else next(
-        (value for flag in other_flags if (value := flag_value(tokens, flag, variables))), ""
-    )
+    if file_flag in flags:
+        return expand_static_value(shlex.quote(flags[file_flag]), variables) or "", ""
+    if other_flag in flags:
+        return "", expand_static_value(shlex.quote(flags[other_flag]), variables) or ""
     for scope in (variables, os.environ):
-        if not file and not other:
-            file = scope.get(file_variable, "")
-            other = "" if file else scope.get(other_variable, "")
-    return file, other
+        if scope.get(file_variable):
+            return scope[file_variable], ""
+        if scope.get(other_variable):
+            return "", scope[other_variable]
+    return "", ""
 
 
 def discovered_job(
@@ -1305,7 +1311,7 @@ def discovered_job(
     invocation = restic_backup_invocation(exec_text, script_text)
     if invocation is None:
         return None
-    inline_assignments, backup_tokens = invocation
+    inline_assignments, command, flags = invocation
 
     variables = {
         name: value for name, value in static_variables().items() if name not in RESTIC_SOURCE_VARIABLES
@@ -1318,18 +1324,18 @@ def discovered_job(
     parse_environment(shlex.join(inline_assignments), variables)
 
     repository, repository_location = discovered_source(
-        backup_tokens, variables, ["--repository-file"], ["--repo", "-r"],
+        flags, variables, "--repository-file", "--repo",
         "RESTIC_REPOSITORY_FILE", "RESTIC_REPOSITORY",
     )
     password, password_command = discovered_source(
-        backup_tokens, variables, ["--password-file", "-p"], ["--password-command"],
+        flags, variables, "--password-file", "--password-command",
         "RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND",
     )
-    tag = flag_value(backup_tokens, "--tag", variables) or ""
+    tag = expand_static_value(shlex.quote(flags.get("--tag", "")), variables)
 
     # The restic the backup command names, or the one systemd resolved for a
     # bare name in ExecStart.
-    executable = expand_static_value(shlex.quote(backup_tokens[0]), variables) or ""
+    executable = expand_static_value(shlex.quote(command), variables) or ""
     if "/" not in executable:
         executable = next(
             (path for path, _ in entries if Path(path).name == "restic"), ""
@@ -1341,6 +1347,8 @@ def discovered_job(
         missing.append("RESTIC_REPOSITORY_FILE or RESTIC_REPOSITORY")
     if not password and not password_command:
         missing.append("RESTIC_PASSWORD_FILE or RESTIC_PASSWORD_COMMAND")
+    if tag is None:
+        missing.append("all backup tags")
     discovery_error = ""
     if missing:
         discovery_error = "Automatic discovery could not find " + " and ".join(missing)
@@ -1355,7 +1363,7 @@ def discovered_job(
         "passwordFile": str(expanded_path(password)) if password else "",
         "passwordCommand": password_command,
         "restic": executable,
-        "tag": tag,
+        "tag": tag or "",
         "maxRunAgeHours": 36,
         "maxRunAgeExplicit": False,
         "checkService": None,

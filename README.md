@@ -71,7 +71,9 @@ The plugin discovers restic jobs automatically. It lists user systemd timers, in
 - `RESTIC_REPOSITORY_FILE`, or `RESTIC_REPOSITORY` / `--repo`
 - `RESTIC_PASSWORD_FILE`, or `RESTIC_PASSWORD_COMMAND` / `--password-command`
 - The restic executable the backup command names, when its path is static
-- The backup tag when present
+- All tags on the backup command, including repeated `--tag` flags
+
+Discovery skips dry runs. If a job uses several tags, the panel and snapshot browser only show snapshots that have all of them. For example, `--tag shared --tag home` excludes snapshots tagged only `shared`.
 
 Discovery never sources or executes a backup script. Direct restic commands and static shell assignments are supported. Assignments count in the order the script makes them, so one made after the backup command does not change it, and assignments in front of the command, as in `env RESTIC_REPOSITORY=/srv/restic restic backup`, apply to it. Flags on the restic command beat the unit's environment, and a file beats its alternative. A password command runs as you, the same way restic runs it for the backup service, so it must work from the Omarchy shell's session (for example `secret-tool` with an unlocked keyring). Variables exported in that session count too, so a `RESTIC_PASSWORD_COMMAND` set there is used for any discovered job that declares no password source of its own. The same goes for a repository. Dynamic command construction and unusual credential loading need an override.
 
@@ -120,7 +122,7 @@ Job fields:
 | `passwordFile` | One of these two | Restic repository password file |
 | `passwordCommand` | One of these two | Command that prints the repository password |
 | `restic` | No | Executable name or path, defaults to `restic` |
-| `tag` | No | Restricts snapshots and stats to one restic tag |
+| `tag` | No | Restricts snapshots and stats to one tag or all tags in a comma-separated list, such as `shared,home` |
 | `maxRunAgeHours` | No | Successful-run deadline. Defaults to 36 hours or the configured timer interval plus its random delay and 12 hours, whichever is larger. Calendar deadlines follow the next scheduled occurrence after the last successful run or trigger. If the schedule cannot be evaluated, the default is 36 hours |
 | `checkService` | No | Existing user service that runs `restic check` |
 | `checkTimer` | No | Timer for the integrity-check service |
