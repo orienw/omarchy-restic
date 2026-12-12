@@ -1,4 +1,5 @@
 import QtQuick
+import qs.Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -72,9 +73,11 @@ BarWidget {
     RotationAnimation on textRotation {
       from: 0
       to: 360
-      duration: 900
+      // Omarchy 4.0.6 predates the shell's reduced-motion setting.
+      duration: typeof Style.duration === "function" ? Style.duration(900) : 900
       loops: Animation.Infinite
-      running: root.busy
+      running: root.busy && !Style.reduceMotion
+      onStopped: button.textRotation = 0
     }
 
     onPressed: function(buttonCode) {

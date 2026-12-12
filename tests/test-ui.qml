@@ -1,6 +1,7 @@
 import QtQuick
 import QtTest
 import Quickshell
+import qs.Commons
 
 ShellRoot {
   id: root
@@ -594,6 +595,7 @@ ShellRoot {
         }
         fakeService.jobs = bothJobs
         fakeService.activeJobs = 0
+        if ("reduceMotion" in Style) Style.reduceMotion = false
         fakeService.overallStatus = "running"
         root.rotationStart = root.barButton.textRotation
         root.stage = 5
@@ -604,6 +606,29 @@ ShellRoot {
         if (widget.status !== "running"
             || Math.abs(root.barButton.textRotation - root.rotationStart) < 1) {
           root.fail("the running state did not animate the bar icon")
+          return
+        }
+        fakeService.overallStatus = "healthy"
+        root.stage = 51
+        return
+      }
+
+      if (root.stage === 51) {
+        if (root.barButton.textRotation !== 0) {
+          root.fail("the idle bar icon kept the spinner's rotation")
+          return
+        }
+        if ("reduceMotion" in Style) {
+          fakeService.overallStatus = "running"
+          Style.reduceMotion = true
+        }
+        root.stage = 52
+        return
+      }
+
+      if (root.stage === 52) {
+        if (root.barButton.textRotation !== 0) {
+          root.fail("the running bar icon spun with reduced motion enabled")
           return
         }
         if (!events.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)) {
