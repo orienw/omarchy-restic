@@ -299,6 +299,34 @@ ShellRoot {
         return
       }
       var checkTimerOff = { code: "integrity-timer", message: "Integrity-check timer needs attention", severity: "warning" }
+      var failedCheck = { code: "integrity-failed", message: "Check failed", severity: "warning" }
+      var timerUnknown = { code: "integrity-timer-unknown", severity: "unknown" }
+      var checkAlerts = function(previous, issues, active) {
+        var job = checkJob("attention", false, issues)
+        job.integrity.active = !!active
+        return alertsFor(previous.known, [job])
+      }
+      var failedFirst = checkAlerts({}, [failedCheck, timerUnknown])
+      var disabledLater = checkAlerts(failedFirst, [failedCheck, checkTimerOff])
+      var retry = checkAlerts(disabledLater, [checkTimerOff], true)
+      var gap = checkAlerts(retry, [failedCheck, timerUnknown])
+      var checkRecovered = checkAlerts(gap, [checkTimerOff])
+      if (failedFirst.notices.length !== 1 || disabledLater.notices.length !== 1
+          || disabledLater.notices[0][8] !== checkTimerOff.message
+          || disabledLater.notices[0].indexOf("restic-home-check.service") === -1
+          || retry.notices.length || gap.notices.length || checkRecovered.notices.length) {
+        root.fail("the check and its timer hid or repeated one another's alerts")
+        return
+      }
+      var disabledFirst = checkAlerts({}, [integrityUnknown, checkTimerOff])
+      var failedLater = checkAlerts(disabledFirst, [failedCheck, checkTimerOff])
+      var repairedDuringRetry = checkAlerts(failedLater, [], true)
+      var disabledAgain = checkAlerts(repairedDuringRetry, [checkTimerOff], true)
+      if (disabledFirst.notices.length !== 1 || failedLater.notices.length !== 1
+          || failedLater.notices[0][8] !== failedCheck.message || disabledAgain.notices.length !== 1) {
+        root.fail("a check in progress or unavailable prevented tracking its timer")
+        return
+      }
       var timerRepaired = alertsFor(alertsFor({}, [checkJob("attention", false, [checkTimerOff])]).known,
         [checkJob("attention", false)])
       if (timerRepaired.notices.length !== 1) {

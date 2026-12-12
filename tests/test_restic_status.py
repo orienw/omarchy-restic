@@ -2294,6 +2294,36 @@ class ResticStatusTest(unittest.TestCase):
                 self.assertEqual(integrity["statusText"], "Integrity-check service status is unavailable")
                 self.assertEqual(self.collect(FakeRunner())["overallStatus"], "healthy")
 
+    def test_integrity_timer_and_service_problems_are_reported_independently(self):
+        config = json.loads(self.config.read_text())
+        config["jobs"][0].update(checkService="check.service", checkTimer="check.timer")
+        self.config.write_text(json.dumps(config))
+        timer = {"unit": "check.timer", "available": True, "loadState": "loaded",
+                 "activeState": "inactive", "unitFileState": "disabled"}
+        failed = {"lastRun": {"result": "failed", "message": "Check failed"}}
+        for state, code in (
+            (failed, "integrity-failed"),
+            ({"lastSuccessAt": restic_status.isoformat(NOW - timedelta(days=31))}, "integrity-overdue"),
+            ({"active": True}, None),
+            ({"available": False}, "integrity-unknown"),
+        ):
+            with self.subTest(state=state), patch.object(
+                restic_status, "collect_unit", side_effect=[
+                    {"available": True, "loadState": "loaded", "lastRun": {"result": "success"}},
+                    {"available": True, "loadState": "loaded", **state},
+                ],
+            ), patch.object(restic_status, "timer_state", side_effect=[
+                dict(timer, activeState="active", unitFileState="enabled"), timer,
+            ]):
+                job = self.collect(FakeRunner())["jobs"][0]
+                self.assertEqual(job["status"], "attention")
+                self.assertIn("Integrity-check timer needs attention", job["statusText"])
+                if code == "integrity-failed":
+                    self.assertIn("Check failed", job["statusText"])
+                self.assertEqual(job["integrity"]["active"], state.get("active", False))
+                expected = [code, "integrity-timer"] if code else ["integrity-timer"]
+                self.assertEqual([entry["code"] for entry in job["issues"]], expected)
+
     def test_invalid_config_returns_an_unknown_report(self):
         self.config.write_text('{"schemaVersion":1,"jobs":[]}', encoding="utf-8")
         report = self.collect(FakeRunner())

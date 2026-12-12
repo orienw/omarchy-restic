@@ -2400,7 +2400,7 @@ def issue(code: str, message: str, severity: str = "warning") -> dict[str, str]:
 
 def evaluate_integrity(
     job: dict[str, Any], runner: Runner, timeout: int, now: datetime
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
     if not job.get("checkService"):
         return {
             "status": "not-configured",
@@ -2408,7 +2408,7 @@ def evaluate_integrity(
             "lastRun": None,
             "lastSuccessAt": None,
             "timer": None,
-        }
+        }, []
 
     service = collect_unit(job["checkService"], runner, timeout, "Integrity check")
     timer = (
@@ -2418,56 +2418,55 @@ def evaluate_integrity(
     )
     last_run = service.get("lastRun")
     last_success = service.get("lastSuccessAt")
-    # Each problem has its own code, so fixing one cannot hide the next.
-    issue_code = ""
+    issues = []
+    active = service.get("active", False)
     if not service.get("available"):
-        status = "unknown"
-        status_text = "Integrity-check service status is unavailable"
-    elif service.get("active"):
-        status = "running"
-        status_text = "Integrity check in progress"
-    elif service.get("available") and service.get("loadState") != "loaded":
-        status = "attention"
-        status_text = "Integrity-check service is not loaded"
-        issue_code = "integrity-not-loaded"
-    elif service.get("remainsActive"):
-        status = "attention"
-        status_text = REMAINS_ACTIVE.format("Integrity-check service")
-        issue_code = "integrity-remains-active"
-    elif last_run and last_run.get("result") == "failed":
-        status = "attention"
-        status_text = last_run.get("message") or "Last integrity check failed"
-        issue_code = "integrity-failed"
-    elif timer and not timer.get("available"):
-        status = "unknown"
-        status_text = "Integrity-check timer status is unavailable"
+        issues.append(issue("integrity-unknown", "Integrity-check service status is unavailable", "unknown"))
+    elif not active:
+        if service.get("loadState") != "loaded":
+            issues.append(issue("integrity-not-loaded", "Integrity-check service is not loaded"))
+        elif service.get("remainsActive"):
+            issues.append(issue("integrity-remains-active", REMAINS_ACTIVE.format("Integrity-check service")))
+        elif last_run and last_run.get("result") == "failed":
+            issues.append(issue("integrity-failed", last_run.get("message") or "Last integrity check failed"))
+        elif not last_success:
+            issues.append(issue("integrity-unknown", "No completed integrity check", "unknown"))
+        elif (age_hours(last_success, now) or 0) > job["checkMaxAgeHours"]:
+            issues.append(issue("integrity-overdue", "Integrity check is overdue"))
+
+    # The schedule can break or recover independently of a check's result.
+    if timer and not timer.get("available"):
+        issues.append(issue("integrity-timer-unknown", "Integrity-check timer status is unavailable", "unknown"))
     elif timer and (
         timer.get("loadState") != "loaded"
         or timer.get("activeState") != "active"
         or timer.get("unitFileState") in {"disabled", "masked", "bad"}
     ):
+        issues.append(issue("integrity-timer", "Integrity-check timer needs attention"))
+
+    warnings = [entry for entry in issues if entry["severity"] == "warning"]
+    if warnings:
         status = "attention"
-        status_text = "Integrity-check timer needs attention"
-        issue_code = "integrity-timer"
-    elif not last_success:
+        status_text = ". ".join(entry["message"] for entry in warnings)
+    elif issues:
         status = "unknown"
-        status_text = "No completed integrity check"
-    elif (age_hours(last_success, now) or 0) > job["checkMaxAgeHours"]:
-        status = "attention"
-        status_text = "Integrity check is overdue"
-        issue_code = "integrity-overdue"
+        status_text = issues[0]["message"]
+    elif active:
+        status = "running"
+        status_text = "Integrity check in progress"
     else:
         status = "healthy"
         status_text = "Last integrity check passed"
     return {
         "status": status,
         "statusText": status_text,
-        "issueCode": issue_code,
+        "issueCode": warnings[0]["code"] if warnings else "",
+        "active": active,
         "unit": job["checkService"],
         "lastRun": last_run,
         "lastSuccessAt": last_success,
         "timer": timer,
-    }
+    }, issues
 
 
 def evaluate_job(
@@ -2496,7 +2495,7 @@ def evaluate_job(
         now=now,
         last_run=run_identity(service.get("lastRun")),
     )
-    integrity = evaluate_integrity(job, runner, timeout, now)
+    integrity, integrity_issues = evaluate_integrity(job, runner, timeout, now)
     issues: list[dict[str, str]] = []
 
     if service.get("available") and service.get("loadState") != "loaded":
@@ -2550,10 +2549,7 @@ def evaluate_job(
         # looking at the wrong repository or tag.
         issues.append(issue("repository-no-snapshots", "Last run succeeded, but no snapshots match this job"))
 
-    if integrity["status"] == "attention":
-        issues.append(issue(integrity["issueCode"], integrity["statusText"]))
-    elif integrity["status"] == "unknown":
-        issues.append(issue("integrity-unknown", integrity["statusText"], "unknown"))
+    issues.extend(integrity_issues)
 
     critical = any(entry["severity"] == "critical" for entry in issues)
     warnings = any(entry["severity"] == "warning" for entry in issues)
@@ -2575,7 +2571,7 @@ def evaluate_job(
             (entry for entry in issues if entry["severity"] in {"critical", "warning"}),
             issues[0],
         )
-        status_text = primary_issue["message"]
+        status_text = integrity["statusText"] if primary_issue in integrity_issues else primary_issue["message"]
     elif status == "unknown":
         unknown_issue = next((entry for entry in issues if entry["severity"] == "unknown"), None)
         status_text = unknown_issue["message"] if unknown_issue else "Waiting for a verified completed run"

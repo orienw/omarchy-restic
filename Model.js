@@ -217,6 +217,7 @@ function canBackUp(job) {
 function alertComponent(code) {
   var value = String(code || "")
   if (value.indexOf("timer-") === 0) return "timer"
+  if (value.indexOf("integrity-timer") === 0) return "integrity-timer"
   if (value.indexOf("integrity-") === 0) return "integrity"
   if (value.indexOf("repository-") === 0) return "repository"
   return "service"
@@ -232,7 +233,7 @@ function componentObserved(job, component) {
       return false
   }
   if (component === "service") return !serviceActive(job)
-  if (component === "integrity") return !(job.integrity && job.integrity.status === "running")
+  if (component === "integrity") return !(job.integrity && (job.integrity.active || job.integrity.status === "running"))
   return true
 }
 
@@ -280,7 +281,7 @@ function nextAlerts(previous, jobs, degraded) {
       if (!previous[alerts[a].key]) fresh.push(alerts[a])
     }
     // Integrity problems notify apart, so each notification opens its own journal.
-    var integrity = fresh.filter(function(alert) { return alertComponent(alert.issue.code) === "integrity" })
+    var integrity = fresh.filter(function(alert) { return alertComponent(alert.issue.code).indexOf("integrity") === 0 })
     var others = fresh.filter(function(alert) { return integrity.indexOf(alert) === -1 })
     if (others.length > 0) notices.push(alertCommand(job, others, backupUnit(job)))
     if (integrity.length > 0)
