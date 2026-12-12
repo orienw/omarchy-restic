@@ -116,7 +116,7 @@ Flickable {
     loading = false
     handle(item, _stdout)
     if (_pending) {
-      var next = _pending
+      const next = _pending
       _pending = null
       request(next)
     }
@@ -176,7 +176,7 @@ Flickable {
     folderExists = listing.exists === true
     truncated = listing.truncated === true
     selectedIndex = -1
-    for (var i = 0; selectedName && i < entries.length; i++) {
+    for (let i = 0; selectedName && i < entries.length; i++) {
       if (entries[i].name === selectedName) {
         selectedIndex = i
         break
@@ -257,7 +257,7 @@ Flickable {
 
   function restoreLabel() {
     if (restoring) {
-      var percent = service.restorePercent >= 0 ? " " + Math.round(service.restorePercent * 100) + "%" : ""
+      const percent = service.restorePercent >= 0 ? " " + Math.round(service.restorePercent * 100) + "%" : ""
       return "Restoring " + service.restoreName + "..." + percent
     }
     if (!selectedName) return "Restore"

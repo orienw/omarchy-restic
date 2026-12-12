@@ -80,9 +80,9 @@ Item {
   function findSettings() {
     var layout = shell && shell.barConfig ? shell.barConfig.layout : null
     var sections = layout ? Object.keys(layout) : []
-    for (var s = 0; s < sections.length; s++) {
-      var widgets = layout && Array.isArray(layout[sections[s]]) ? layout[sections[s]] : []
-      for (var w = 0; w < widgets.length; w++) {
+    for (let s = 0; s < sections.length; s++) {
+      const widgets = layout && Array.isArray(layout[sections[s]]) ? layout[sections[s]] : []
+      for (let w = 0; w < widgets.length; w++) {
         if (widgets[w] && String(widgets[w].id || "") === pluginId) return widgets[w]
       }
     }
@@ -150,7 +150,7 @@ Item {
     var next = Model.nextAlerts(alertedKeys, jobs, degraded)
     alertedKeys = next.known
     if (!notificationsEnabled) return
-    for (var i = 0; i < next.notices.length; i++) Quickshell.execDetached(next.notices[i])
+    for (let i = 0; i < next.notices.length; i++) Quickshell.execDetached(next.notices[i])
   }
 
   function elideError(value) {
@@ -166,7 +166,7 @@ Item {
     else if (!applyReport(_stdout) && _stderr !== "")
       _collectorError = elideError(_stderr)
     if (forcePending || refreshPending) {
-      var force = forcePending
+      const force = forcePending
       forcePending = false
       Qt.callLater(function() { root.refresh(force) })
     }
@@ -247,8 +247,8 @@ Item {
   function _finishStart() {
     if (!_startStderrDone || !_startExited) return
     if (_startExitCode !== 0) {
-      var job = Model.findJob(jobs, startingJob)
-      var name = job ? String(job.name || job.id) : startingJob
+      const job = Model.findJob(jobs, startingJob)
+      const name = job ? String(job.name || job.id) : startingJob
       actionError = elideError("Could not start " + name + ": "
         + (_startStderr || "systemctl exited with " + _startExitCode))
     }

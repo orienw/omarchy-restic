@@ -23,7 +23,7 @@ Panel {
   // targets nothing until the cursor moves.
   property string cursorJobId: ""
   readonly property int cursorIndex: {
-    for (var i = 0; cursorJobId !== "" && i < jobs.length; i++) {
+    for (let i = 0; cursorJobId !== "" && i < jobs.length; i++) {
       if (String(jobs[i].id) === cursorJobId) return i
     }
     return -1
@@ -116,8 +116,8 @@ Panel {
   }
 
   function jobCard(jobId) {
-    for (var i = 0; i < jobRepeater.count; i++) {
-      var card = jobRepeater.itemAt(i)
+    for (let i = 0; i < jobRepeater.count; i++) {
+      const card = jobRepeater.itemAt(i)
       if (card && String(card.job && card.job.id || "") === String(jobId)) return card
     }
     return null
