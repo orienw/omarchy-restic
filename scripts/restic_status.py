@@ -1199,24 +1199,24 @@ def parse_properties(output: str) -> dict[str, str]:
     return result
 
 
-def systemd_show(
-    unit: str,
+def show_units(
+    units: list[str],
     properties: list[str],
     runner: Runner,
     timeout: int,
-) -> dict[str, Any]:
-    command = [
-        "systemctl",
-        "--user",
-        "--timestamp=unix",
-        "show",
-        unit,
-        "--no-pager",
-    ]
+) -> subprocess.CompletedProcess[str]:
+    command = ["systemctl", "--user", "--timestamp=unix", "show", "--no-pager"]
     for prop in properties:
         command.extend(["--property", prop])
+    command.extend(["--", *units])
+    return runner.run(command, timeout=timeout)
+
+
+def systemd_show(
+    unit: str, properties: list[str], runner: Runner, timeout: int
+) -> dict[str, Any]:
     try:
-        result = runner.run(command, timeout=timeout)
+        result = show_units([unit], properties, runner, timeout)
     except subprocess.TimeoutExpired:
         return {"available": False, "error": "The systemd user manager did not respond in time"}
     except OSError as error:
@@ -1224,6 +1224,31 @@ def systemd_show(
     if result.returncode != 0:
         return {"available": False, "error": sanitize(result.stderr or result.stdout)}
     return {"available": True, "properties": parse_properties(result.stdout)}
+
+
+def discovery_properties(
+    units: list[str], properties: list[str], runner: Runner, timeout: int
+) -> dict[str, dict[str, str]]:
+    records: dict[str, dict[str, str]] = {}
+    try:
+        if len(units) > 1:
+            result = show_units(units, ["Id", "Names", *properties], runner, timeout)
+            # Even a failed batch can return complete records for other units.
+            for block in result.stdout.split("\n\n"):
+                record = parse_properties(block)
+                if "Id" in record:
+                    records[record["Id"]] = record
+                    for alias in record.get("Names", "").split():
+                        records[alias] = record
+        for unit in units:
+            if unit not in records:
+                result = show_units([unit], properties, runner, timeout)
+                if result.returncode == 0:
+                    records[unit] = parse_properties(result.stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        # A missing client or hung manager cannot be fixed by retrying N times.
+        pass
+    return records
 
 
 def list_user_timers(runner: Runner, timeout: int) -> list[str]:
@@ -1256,13 +1281,10 @@ def list_user_timers(runner: Runner, timeout: int) -> list[str]:
     return sorted(timers)
 
 
-def timer_services(timer: str, runner: Runner, timeout: int) -> list[str]:
-    shown = systemd_show(timer, ["Triggers"], runner, timeout)
-    if not shown["available"]:
-        raise DiscoveryError(f"Could not inspect {timer}: {shown.get('error', '')}")
+def timer_services(timer: str, properties: dict[str, str]) -> list[str]:
     services = [
         unit
-        for unit in shown["properties"].get("Triggers", "").split()
+        for unit in properties.get("Triggers", "").split()
         if UNIT_PATTERN.fullmatch(unit) and unit.endswith(".service")
     ]
     if services:
@@ -1296,19 +1318,8 @@ def discovered_source(
 def discovered_job(
     service: str,
     timer: str,
-    runner: Runner,
-    timeout: int,
+    properties: dict[str, str],
 ) -> dict[str, Any] | None:
-    shown = systemd_show(
-        service,
-        ["LoadState", "Description", "ExecStart", "Environment", "EnvironmentFiles"],
-        runner,
-        timeout,
-    )
-    if not shown["available"]:
-        raise DiscoveryError(f"Could not inspect {service}: {shown.get('error', '')}")
-
-    properties = shown["properties"]
     description = properties.get("Description", "")
     exec_text = properties.get("ExecStart", "")
     entries = exec_entries(exec_text)
@@ -1386,24 +1397,33 @@ def discovered_job(
 def discover_jobs(runner: Runner, timeout: int) -> tuple[list[dict[str, Any]], list[str]]:
     jobs: list[dict[str, Any]] = []
     failed_units: list[str] = []
-    seen_services: set[str] = set()
-    for timer in list_user_timers(runner, timeout):
-        try:
-            services = timer_services(timer, runner, timeout)
-        except DiscoveryError:
+    timers = list_user_timers(runner, timeout)
+    timer_props = discovery_properties(timers, ["LoadState", "Triggers"], runner, timeout)
+    services: dict[str, str] = {}
+    for timer in timers:
+        props = timer_props.get(timer)
+        if props is None:
             failed_units.append(timer)
             continue
-        for service in services:
-            if service in seen_services:
-                continue
-            seen_services.add(service)
-            try:
-                job = discovered_job(service, timer, runner, timeout)
-            except DiscoveryError:
-                failed_units.append(service)
-                continue
-            if job:
-                jobs.append(job)
+        for service in timer_services(timer, props):
+            services.setdefault(service, timer)
+
+    service_props = discovery_properties(
+        list(services), ["LoadState", "Description", "ExecStart", "Environment", "EnvironmentFiles"],
+        runner, timeout,
+    )
+    for service, timer in services.items():
+        props = service_props.get(service)
+        if props is None:
+            failed_units.append(service)
+            continue
+        try:
+            job = discovered_job(service, timer, props)
+        except DiscoveryError:
+            failed_units.append(service)
+            continue
+        if job:
+            jobs.append(job)
     return jobs, failed_units
 
 

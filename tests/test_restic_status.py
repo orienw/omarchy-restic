@@ -101,7 +101,7 @@ class FakeRunner:
         if command[0] == "systemctl":
             if "list-unit-files" in command or "list-units" in command:
                 return subprocess.CompletedProcess(command, 0, "", "")
-            unit = command[command.index("show") + 1]
+            unit = command[-1]
             return self._systemctl(command, unit)
         if command[0] == "journalctl":
             if any(argument.startswith("USER_UNIT=") for argument in command):
@@ -389,45 +389,31 @@ class DiscoveryRunner(FakeRunner):
             if self.empty_shows:
                 self.calls.append((command, env))
                 return subprocess.CompletedProcess(command, 0, "", "")
-            unit = command[command.index("show") + 1]
-            properties = {
-                command[index + 1]
-                for index, argument in enumerate(command[:-1])
-                if argument == "--property"
-            }
-            if properties == {"Triggers"}:
+            units = command[command.index("--") + 1:]
+            if "Triggers" in command or "Description" in command:
                 self.calls.append((command, env))
-                if self.trigger_error and unit == self.timer:
-                    return subprocess.CompletedProcess(command, 1, "", "Failed to get timer properties")
-                trigger = (
-                    "restic-documents.service"
-                    if unit == self.timer
-                    else "systemd-tmpfiles-clean.service"
-                )
-                return subprocess.CompletedProcess(command, 0, f"Triggers={trigger}\n", "")
-            if "Description" in properties:
-                self.calls.append((command, env))
-                if self.show_error and unit == "restic-documents.service":
-                    return subprocess.CompletedProcess(command, 1, "", "Failed to get properties")
-                if unit == "restic-documents.service":
-                    output = "\n".join([
-                        "LoadState=loaded",
-                        f"Description={self.description}",
-                        "FragmentPath=",
-                        f"ExecStart={{ path={self.script} ; argv[]={self.script} ; ignore_errors=no ; }}",
-                        "Environment=",
-                        "EnvironmentFiles=",
-                    ])
-                else:
-                    output = "\n".join([
-                        "LoadState=loaded",
-                        "Description=Daily temporary-file cleanup",
-                        "FragmentPath=",
-                        "ExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no ; }",
-                        "Environment=",
-                        "EnvironmentFiles=",
-                    ])
-                return subprocess.CompletedProcess(command, 0, output, "")
+                blocks = []
+                for unit in reversed(units):
+                    lines = [f"Id={unit}", "LoadState=loaded"]
+                    if "Triggers" in command:
+                        if self.trigger_error and unit == self.timer:
+                            return subprocess.CompletedProcess(command, 1, "", "Failed to get timer properties")
+                        trigger = "restic-documents.service" if unit == self.timer else "systemd-tmpfiles-clean.service"
+                        lines.append(f"Triggers={trigger}")
+                    elif unit == "restic-documents.service":
+                        if self.show_error:
+                            return subprocess.CompletedProcess(command, 1, "", "Failed to get properties")
+                        lines.extend([
+                            f"Description={self.description}",
+                            f"ExecStart={{ path={self.script} ; argv[]={self.script} ; ignore_errors=no ; }}",
+                        ])
+                    else:
+                        lines.extend([
+                            "Description=Daily temporary-file cleanup",
+                            "ExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no ; }",
+                        ])
+                    blocks.append("\n".join(lines))
+                return subprocess.CompletedProcess(command, 0, "\n\n".join(blocks) + "\n", "")
 
         return super().run(command, timeout=timeout, env=env)
 
@@ -531,6 +517,52 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(report["jobs"][0]["repository"]["snapshotCount"], 2)
         snapshot_call = next(call for call in runner.calls if "snapshots" in call[0])
         self.assertIn("--tag=documents", snapshot_call[0])
+
+    def test_discovery_batches_lookups_and_matches_reordered_results_by_unit(self):
+        runner = DiscoveryRunner(self.discovery_script(), timer="nightly.timer")
+        jobs, failed = restic_status.discover_jobs(runner, 5)
+        self.assertEqual(failed, [])
+        self.assertEqual([(job["timer"], job["service"]) for job in jobs], [
+            ("nightly.timer", "restic-documents.service"),
+        ])
+        self.assertEqual(len(runner.calls), 4)
+        timers, services = [cmd[cmd.index("--") + 1:] for cmd, _ in runner.calls if "show" in cmd]
+        self.assertEqual(timers, ["nightly.timer", "systemd-tmpfiles-clean.timer"])
+        self.assertEqual(services, ["restic-documents.service", "systemd-tmpfiles-clean.service"])
+
+    def test_only_an_unmatched_alias_needs_an_individual_lookup(self):
+        runner = FakeRunner()
+        batch = "Id=canonical.timer\nTriggers=primary.service\n\nId=other.timer\nTriggers=other.service\n"
+        with patch.object(runner, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, batch, ""),
+            subprocess.CompletedProcess([], 0, "Triggers=primary.service\n", ""),
+        ]) as run:
+            props = restic_status.discovery_properties(["alias.timer", "other.timer"], ["Triggers"], runner, 5)
+        self.assertEqual(props["alias.timer"]["Triggers"], "primary.service")
+        self.assertEqual(props["other.timer"]["Triggers"], "other.service")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args.args[0][-2:], ["--", "alias.timer"])
+
+    def test_partial_batch_matches_aliases_and_retries_only_missing_units(self):
+        runner = FakeRunner()
+        batch = "Id=main.timer\nNames=main.timer alias.timer\nTriggers=primary.service\n"
+        with patch.object(runner, "run", side_effect=[
+            subprocess.CompletedProcess([], 1, batch, "One unit failed"),
+            subprocess.CompletedProcess([], 1, "", "Unit unavailable"),
+        ]) as run:
+            props = restic_status.discovery_properties(["alias.timer", "other.timer"], ["Triggers"], runner, 5)
+        self.assertEqual(props["alias.timer"]["Triggers"], "primary.service")
+        self.assertNotIn("other.timer", props)
+        self.assertIn("Names", run.call_args_list[0].args[0])
+        self.assertEqual(run.call_args.args[0][-2:], ["--", "other.timer"])
+
+    def test_unresponsive_manager_does_not_time_out_once_per_unit(self):
+        units = [f"job-{n}.timer" for n in range(20)]
+        runner = FakeRunner()
+        for error in (subprocess.TimeoutExpired(["systemctl"], 30), OSError("No systemctl")):
+            with self.subTest(error=error), patch.object(runner, "run", side_effect=error) as run:
+                self.assertEqual(restic_status.discovery_properties(units, ["Triggers"], runner, 30), {})
+                run.assert_called_once()
 
     def test_timer_lists_merge_files_and_loaded_instances(self):
         runner = FakeRunner()
@@ -681,8 +713,7 @@ class ResticStatusTest(unittest.TestCase):
             f"EnvironmentFiles={first} (ignore_errors=no)",
             f"EnvironmentFiles={second} (ignore_errors=no)",
         ]))
-        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        job = restic_status.discovered_job("backup.service", "backup.timer", properties)
         self.assertEqual(job["repositoryFile"], str(self.repository))
         self.assertEqual(job["passwordFile"], str(self.password))
         self.assertEqual(job["discoveryError"], "")
@@ -698,11 +729,8 @@ class ResticStatusTest(unittest.TestCase):
         )
         for commands in ((backup, forget), (forget, backup)):
             with self.subTest(commands=commands):
-                runner = FakeRunner()
-                with patch.object(runner, "run", return_value=subprocess.CompletedProcess(
-                    [], 0, "\n".join(commands), "",
-                )):
-                    job = restic_status.discovered_job("backup.service", "backup.timer", runner, 5)
+                properties = restic_status.parse_properties("\n".join(commands))
+                job = restic_status.discovered_job("backup.service", "backup.timer", properties)
                 self.assertIsNotNone(job)
                 self.assertEqual(job["repository"], "/srv/backup")
                 self.assertEqual(job["passwordCommand"], "backup-secret")
@@ -718,8 +746,7 @@ class ResticStatusTest(unittest.TestCase):
             "ExecStart={ path=/usr/bin/restic ; argv[]=/usr/bin/restic backup /home ; ignore_errors=no ; }",
             f"EnvironmentFiles={environment} (ignore_errors=no)",
         ]))
-        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        job = restic_status.discovered_job("backup.service", "backup.timer", properties)
 
         self.assertEqual(job["discoveryError"], "")
         self.assertEqual(job["repositoryFile"], "")
@@ -742,8 +769,7 @@ class ResticStatusTest(unittest.TestCase):
             "ExecStart={ path=/usr/bin/restic ; argv[]=/usr/bin/restic backup /home ; ignore_errors=no ; }",
             f"EnvironmentFiles={environment} (ignore_errors=no)",
         ]))
-        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        job = restic_status.discovered_job("backup.service", "backup.timer", properties)
 
         self.assertEqual(job["discoveryError"], "")
         self.assertEqual(job["repository"], "rclone:remote:Backups/laptop")
@@ -801,10 +827,8 @@ class ResticStatusTest(unittest.TestCase):
             " --password-command=service-secret backup /home ; ignore_errors=no ; }"
         )
         session = {"RESTIC_REPOSITORY_FILE": str(self.repository), "RESTIC_PASSWORD_FILE": str(self.password)}
-        with patch.dict(os.environ, session), patch.object(
-            restic_status, "systemd_show", return_value={"available": True, "properties": properties}
-        ):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        with patch.dict(os.environ, session):
+            job = restic_status.discovered_job("backup.service", "backup.timer", properties)
 
         self.assertEqual(job["discoveryError"], "")
         self.assertEqual(job["repositoryFile"], "")
@@ -817,8 +841,7 @@ class ResticStatusTest(unittest.TestCase):
             f"ExecStart={{ path={exec_start.split()[0]} ; argv[]={exec_start} ; ignore_errors=no ; }}\n"
             f"Environment={environment}"
         )
-        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
-            return restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        return restic_status.discovered_job("backup.service", "backup.timer", properties)
 
     def test_discovery_reads_settings_as_the_backup_command_sees_them(self):
         unit = f"RESTIC_REPOSITORY=/srv/unit RESTIC_PASSWORD_FILE={self.password}"
@@ -865,8 +888,7 @@ class ResticStatusTest(unittest.TestCase):
         properties = restic_status.parse_properties(
             "ExecStart={ path=/usr/bin/restic ; argv[]=restic backup /home ; ignore_errors=no ; }"
         )
-        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        job = restic_status.discovered_job("backup.service", "backup.timer", properties)
         self.assertEqual(job["restic"], "/usr/bin/restic")
 
     def test_session_settings_apply_only_to_jobs_that_declare_none(self):
@@ -884,10 +906,8 @@ class ResticStatusTest(unittest.TestCase):
             f"ExecStart={{ path=/usr/bin/restic ; argv[]=/usr/bin/restic -r /srv/repo -p {self.password}"
             " backup /home ; ignore_errors=no ; }"
         )
-        with patch.dict(os.environ, {"RESTIC_PASSWORD_FILE": "/srv/session-password"}), patch.object(
-            restic_status, "systemd_show", return_value={"available": True, "properties": properties}
-        ):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        with patch.dict(os.environ, {"RESTIC_PASSWORD_FILE": "/srv/session-password"}):
+            job = restic_status.discovered_job("backup.service", "backup.timer", properties)
 
         self.assertEqual(job["repository"], "/srv/repo")
         self.assertEqual(job["passwordFile"], str(self.password))
@@ -949,8 +969,7 @@ class ResticStatusTest(unittest.TestCase):
             "ExecStart={ path=/usr/bin/restic ; argv[]=/usr/bin/restic backup /home ; ignore_errors=no ; }",
             f"EnvironmentFiles={environment} (ignore_errors=no)",
         ]))
-        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        job = restic_status.discovered_job("backup.service", "backup.timer", properties)
 
         self.assertEqual(
             restic_status.restic_command(job, "/usr/bin/restic", self.root)[4:],
@@ -965,8 +984,7 @@ class ResticStatusTest(unittest.TestCase):
             "ExecStart={ path=/usr/bin/restic ; argv[]=/usr/bin/restic -r sftp:host:/srv/restic"
             " --password-command pass-show backup /home ; ignore_errors=no ; }"
         )
-        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        job = restic_status.discovered_job("backup.service", "backup.timer", properties)
 
         self.assertEqual(job["discoveryError"], "")
         self.assertEqual(job["repository"], "sftp:host:/srv/restic")
@@ -976,8 +994,7 @@ class ResticStatusTest(unittest.TestCase):
         properties = restic_status.parse_properties(
             "ExecStart={ path=/usr/bin/restic ; argv[]=/usr/bin/restic backup /home ; ignore_errors=no ; }"
         )
-        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        job = restic_status.discovered_job("backup.service", "backup.timer", properties)
 
         self.assertIn("RESTIC_REPOSITORY_FILE or RESTIC_REPOSITORY", job["discoveryError"])
         self.assertIn("RESTIC_PASSWORD_FILE or RESTIC_PASSWORD_COMMAND", job["discoveryError"])
@@ -993,8 +1010,7 @@ class ResticStatusTest(unittest.TestCase):
             "Environment": f"RESTIC_REPOSITORY_FILE={self.repository} RESTIC_PASSWORD_FILE={self.password}",
             "EnvironmentFiles": "",
         }
-        with patch.object(restic_status, "systemd_show", return_value={"available": True, "properties": properties}):
-            job = restic_status.discovered_job("backup.service", "backup.timer", FakeRunner(), 5)
+        job = restic_status.discovered_job("backup.service", "backup.timer", properties)
         self.assertEqual(job["repositoryFile"], str(self.repository))
         self.assertEqual(job["passwordFile"], str(self.password))
         self.assertEqual(job["discoveryError"], "")
@@ -1306,9 +1322,7 @@ class ResticStatusTest(unittest.TestCase):
             for command in commands:
                 with self.subTest(prefix=prefix, command=command):
                     script.write_text("\n".join([assignments, prefix, command]))
-                    job = restic_status.discovered_job(
-                        "restic-documents.service", "restic-documents.timer", DiscoveryRunner(script), 5,
-                    )
+                    job = self.discover(str(script))
                     self.assertEqual(job["repositoryFile"], str(self.repository))
                     self.assertEqual(job["passwordFile"], str(self.password))
                     self.assertEqual(job["tag"], "current tag")
