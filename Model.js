@@ -208,9 +208,10 @@ function activeCount(jobs) {
   return (Array.isArray(jobs) ? jobs : []).filter(serviceActive).length
 }
 
-// A unit that stays active after its run cannot be started again.
+// A missing, masked or still-active unit cannot start a new backup.
 function canBackUp(job) {
   return backupUnit(job) !== "" && job.status !== "running" && !serviceActive(job)
+    && (!job.service.loadState || job.service.loadState === "loaded")
     && job.service.activeState !== "active"
 }
 

@@ -39,7 +39,7 @@ The plugin never changes your repository or backup configuration. For status it 
 
 Browsing and restoring add `restic ls --json` and `restic restore`.
 
-**Back up now** runs `systemctl --user start --no-block` on the job's existing backup service, the same thing its timer does. It is unavailable while that job is running. While any job runs, status refreshes every 10 seconds so the result appears promptly.
+**Back up now** runs `systemctl --user start --no-block` on the job's existing backup service, the same thing its timer does. It is unavailable while the job is running or if systemd reports that the service cannot be loaded. While any job runs, status refreshes every 10 seconds so the result appears promptly.
 
 Discovery inspects effective user-unit properties, including drop-ins, and reads referenced environment files and local wrapper scripts as plain text. It never sources them. Environment files override unit environment settings in their declared order.
 
@@ -79,7 +79,9 @@ Discovery never sources or executes a backup script. Direct restic commands and 
 
 An unresolved tag cannot reuse cached results from an unfiltered query.
 
-Discovered job identifiers come from the service unit name, so changing a unit description only changes the label. The last good discovery is cached. If timer discovery later fails, the existing cards remain visible while the panel reports that verification is degraded. If a single service or its wrapper script cannot be inspected, its cached definition is reused the same way. Uninspectable units that have never been discovered as restic jobs are ignored.
+Discovered job identifiers come from the service unit name, so changing a unit description only changes the label. The last good discovery is cached. If timer discovery later fails, the existing cards remain visible while the panel reports that verification is degraded. If a single service or its wrapper script cannot be inspected, its cached definition is reused the same way unless a job override covers it. Uninspectable units that have never been discovered as restic jobs are ignored.
+
+When a timer is still listed but its backup service is missing or masked, a previously discovered job stays visible and needs attention. A masked timer can also be detected on first use if its backup service has the same name.
 
 ## Optional job overrides
 

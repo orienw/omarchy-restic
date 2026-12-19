@@ -191,6 +191,13 @@ ShellRoot {
         root.fail("a backup start was offered for a unit that stays active")
         return
       }
+      for (const loadState of ["masked", "not-found", "bad-setting", "loaded"]) {
+        const unit = { unit: "backup.service", loadState: loadState, activeState: "inactive" }
+        if (Model.canBackUp({ service: unit }) !== (loadState === "loaded")) {
+          root.fail("backup availability did not follow the unit load state: " + loadState)
+          return
+        }
+      }
       if (Model.backupUnit(backupJobs[3]) !== "restic@home\\x20docs.service") {
         root.fail("a systemd-escaped unit name was rejected for a backup start")
         return

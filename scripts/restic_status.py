@@ -1394,17 +1394,23 @@ def discovered_job(
     }
 
 
-def discover_jobs(runner: Runner, timeout: int) -> tuple[list[dict[str, Any]], list[str]]:
+def discover_jobs(runner: Runner, timeout: int) -> tuple[list[dict[str, Any]], dict[str, str | None]]:
     jobs: list[dict[str, Any]] = []
-    failed_units: list[str] = []
+    # A known load state belongs on the job card. Only an inspection failure
+    # (None) leaves us unable to verify discovery.
+    unavailable: dict[str, str | None] = {}
     timers = list_user_timers(runner, timeout)
     timer_props = discovery_properties(timers, ["LoadState", "Triggers"], runner, timeout)
     services: dict[str, str] = {}
     for timer in timers:
         props = timer_props.get(timer)
         if props is None:
-            failed_units.append(timer)
+            unavailable[timer] = None
             continue
+        # Masking removes Triggers. A same-named backup service is still
+        # discoverable on first use, and a custom trigger may be cached.
+        if props.get("LoadState", "loaded") != "loaded":
+            unavailable[timer] = props["LoadState"]
         for service in timer_services(timer, props):
             services.setdefault(service, timer)
 
@@ -1414,17 +1420,20 @@ def discover_jobs(runner: Runner, timeout: int) -> tuple[list[dict[str, Any]], l
     )
     for service, timer in services.items():
         props = service_props.get(service)
-        if props is None:
-            failed_units.append(service)
+        # systemctl show succeeds even for a masked or missing unit. Keep a
+        # known job so the health check can report its actual load state.
+        if props is None or props.get("LoadState", "loaded") != "loaded":
+            unavailable[service] = props["LoadState"] if props else None
             continue
         try:
             job = discovered_job(service, timer, props)
         except DiscoveryError:
-            failed_units.append(service)
+            unavailable[service] = None
             continue
         if job:
             jobs.append(job)
-    return jobs, failed_units
+            unavailable.pop(timer, None)
+    return jobs, unavailable
 
 
 def merge_jobs(
@@ -2669,18 +2678,20 @@ def collect_report(
     discovery_path = discovery_cache_file(cache_dir, config_path)
     discovery_error = ""
     try:
-        discovered_jobs, failed_units = discover_jobs(runner, timeout)
-        if failed_units:
+        discovered_jobs, unavailable = discover_jobs(runner, timeout)
+        if unavailable:
             cached_jobs = load_discovery_cache(discovery_path) or []
-            cached_units = {unit for job in cached_jobs for unit in (job["service"], job["timer"])}
-            failed_units = [unit for unit in failed_units if unit in cached_units]
-            discovered_services = {job["service"] for job in discovered_jobs}
+            covered = {job["service"] for job in discovered_jobs + configured_jobs}
+            failed_units = []
             for cached in cached_jobs:
-                if cached["service"] not in discovered_services and (
-                    cached["service"] in failed_units or cached["timer"] in failed_units
-                ):
-                    discovered_jobs.append(cached)
-                    discovered_services.add(cached["service"])
+                if cached["service"] in covered:
+                    continue
+                for unit in (cached["service"], cached["timer"]):
+                    if unit in unavailable:
+                        discovered_jobs.append(cached)
+                        if unavailable[unit] is None:
+                            failed_units.append(unit)
+                        break
             if failed_units:
                 discovery_error = (
                     "Could not inspect "

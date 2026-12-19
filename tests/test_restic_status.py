@@ -521,7 +521,7 @@ class ResticStatusTest(unittest.TestCase):
     def test_discovery_batches_lookups_and_matches_reordered_results_by_unit(self):
         runner = DiscoveryRunner(self.discovery_script(), timer="nightly.timer")
         jobs, failed = restic_status.discover_jobs(runner, 5)
-        self.assertEqual(failed, [])
+        self.assertEqual(failed, {})
         self.assertEqual([(job["timer"], job["service"]) for job in jobs], [
             ("nightly.timer", "restic-documents.service"),
         ])
@@ -563,6 +563,70 @@ class ResticStatusTest(unittest.TestCase):
             with self.subTest(error=error), patch.object(runner, "run", side_effect=error) as run:
                 self.assertEqual(restic_status.discovery_properties(units, ["Triggers"], runner, 30), {})
                 run.assert_called_once()
+
+    def test_broken_unit_keeps_its_discovered_job_and_reports_attention(self):
+        script = self.discovery_script()
+        for unit, state, issue in (
+            ("restic-documents.service", "not-found", "service-not-loaded"),
+            ("restic-documents.service", "masked", "service-not-loaded"),
+            ("restic-documents.service", "bad-setting", "service-not-loaded"),
+            ("nightly.timer", "masked", "timer-not-loaded"),
+        ):
+            with self.subTest(unit=unit, state=state):
+                runner = DiscoveryRunner(script, timer="nightly.timer")
+                self.assertEqual(self.collect(runner)["overallStatus"], "healthy")
+                run = runner.run
+
+                def broken(command, **kwargs):
+                    result = run(command, **kwargs)
+                    if "show" in command and unit in command:
+                        blocks = result.stdout.strip().split("\n\n")
+                        result.stdout = "\n\n".join(
+                            f"Id={unit}\nLoadState={state}\nActiveState=inactive"
+                            if len(blocks) == 1 or block.startswith(f"Id={unit}\n") else block
+                            for block in blocks
+                        )
+                    return result
+
+                runner.run = broken
+                report = self.collect(runner)
+                self.assertEqual(report["overallStatus"], "attention")
+                self.assertEqual(report["config"]["error"], "")
+                healthy, affected = report["jobs"]
+                self.assertEqual(healthy["status"], "healthy")
+                self.assertEqual(affected["source"], "systemd-cache")
+                self.assertEqual(affected["timer"]["unit"], "nightly.timer")
+                self.assertIn(issue, [entry["code"] for entry in affected["issues"]])
+
+    def test_masked_timer_without_cache_finds_the_same_named_service(self):
+        class MaskedTimer(DiscoveryRunner):
+            def run(self, command, **kwargs):
+                if "list-unit-files" in command:
+                    return subprocess.CompletedProcess(command, 0, f"{self.timer} masked enabled\n", "")
+                if "show" in command and self.timer in command:
+                    output = "LoadState=masked\nUnitFileState=masked\nActiveState=inactive\n"
+                    return subprocess.CompletedProcess(command, 0, output, "")
+                return super().run(command, **kwargs)
+
+        report = self.collect(MaskedTimer(self.discovery_script()), config_path=self.root / "missing.json")
+        [job] = report["jobs"]
+        self.assertEqual(job["source"], "systemd")
+        self.assertEqual(job["statusText"], "Timer is masked")
+        self.assertEqual(report["overallStatus"], "attention")
+        self.assertEqual(report["config"]["error"], "")
+
+    def test_an_override_replaces_an_uninspectable_cached_job_without_degrading_discovery(self):
+        script = self.discovery_script()
+        self.collect(DiscoveryRunner(script))
+        config = json.loads(self.config.read_text())
+        config["jobs"][0].update(service="restic-documents.service", timer="restic-documents.timer")
+        self.config.write_text(json.dumps(config))
+        for runner in (DiscoveryRunner(self.root / "unreadable"), DiscoveryRunner(script, trigger_error=True)):
+            report = self.collect(runner)
+            self.assertEqual(report["overallStatus"], "healthy")
+            self.assertEqual(report["config"]["status"], "ready")
+            self.assertEqual(report["config"]["error"], "")
+            self.assertEqual([job["source"] for job in report["jobs"]], ["config"])
 
     def test_timer_lists_merge_files_and_loaded_instances(self):
         runner = FakeRunner()
