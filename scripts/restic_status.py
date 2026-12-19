@@ -64,24 +64,17 @@ RESTIC_SOURCE_VARIABLES = {
     "RESTIC_REPOSITORY_FILE", "RESTIC_REPOSITORY", "RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND",
 }
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-URI_USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]+@", re.IGNORECASE)
-# A key may be quoted, also with escaped quotes as in JSON inside a quoted field.
+# Start only once per possible scheme, even in long error messages without a URL.
+URI_USERINFO = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)[^/@\s]+@", re.IGNORECASE)
+# Match from the key itself, including any escaped closing quote.
 ASSIGNMENT_KEY = re.compile(
-    r"""(?P<quote>(?:\\?["'])?)(?P<name>\b[A-Za-z0-9_][A-Za-z0-9_-]{0,127})(?P=quote)"""
-    r"(?P<separator>\s*[:=]\s*)"
+    r"""(?P<name>\b[A-Za-z0-9_][A-Za-z0-9_-]{0,127})(?:\\*["'])?\s*[:=]\s*"""
 )
+QUOTE = re.compile(r"""(?<!\\)\\*["']""")
 # An unquoted value ends at "&" only where another query parameter starts.
-ASSIGNMENT_VALUE = re.compile(
-    r'"(?:[^"\\]|\\.)*"|'
-    r"'(?:[^'\\]|\\.)*'|"
-    r"(?:[^\s,;&]|&(?![A-Za-z0-9_-]+=))+"
-)
-AUTHORIZATION = re.compile(
-    r"(?i)\b(?P<name>(?:proxy[_-]?)?authorization)"
-    r"(?P<separator>[\"']?\s*[:=]\s*[\"']?)"
-    r"(?:(?P<scheme>[A-Za-z][A-Za-z0-9-]*)\s+)?"
-    r"(?P<value>[^\s,;]+)"
-)
+UNQUOTED_VALUE = re.compile(r"(?:[^\s,;&]|&(?![A-Za-z0-9_-]+=))+")
+AUTHORIZATION = re.compile(r"(?:proxy[_-]?)?authorization", re.IGNORECASE)
+AUTH_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9-]*)\s+")
 # Any other word before the value may be part of the credential.
 AUTHORIZATION_SCHEMES = {"basic", "bearer", "digest", "negotiate", "token"}
 BEARER_TOKEN = re.compile(
@@ -484,6 +477,21 @@ def credential_name(value: str) -> bool:
     )
 
 
+def credential_end(value: str, start: int) -> int:
+    opening = QUOTE.match(value, start)
+    if not opening:
+        match = UNQUOTED_VALUE.match(value, start)
+        return match.end() if match else start
+
+    # Each layer of JSON escaping doubles the delimiter width (1, 2, 4...).
+    # A literal backslash adds two widths, an embedded quote adds one.
+    width = len(opening[0])
+    for closing in QUOTE.finditer(value, opening.end()):
+        if closing[0][-1] == opening[0][-1] and len(closing[0]) % (2 * width) == width:
+            return closing.end()
+    return len(value)
+
+
 # Only a credential's value is consumed, so a credential nested in a URL, a
 # quoted message, or JSON under an ordinary key is still found.
 def redact_assignments(value: str) -> str:
@@ -492,19 +500,21 @@ def redact_assignments(value: str) -> str:
     while key := ASSIGNMENT_KEY.search(value, position):
         parts.append(value[position:key.end()])
         position = key.end()
-        if credential_name(key.group("name")) and (secret := ASSIGNMENT_VALUE.match(value, position)):
-            parts.append("[redacted]")
-            position = secret.end()
+        name = key.group("name")
+        authorization = AUTHORIZATION.fullmatch(name)
+        if not authorization and not credential_name(name):
+            continue
+        # A scheme and its token form one credential, also under keys like
+        # X-Auth-Token. Hiding just "Bearer" would leave the token visible.
+        scheme = AUTH_SCHEME.match(value, position)
+        if scheme and (authorization or scheme[1].lower() in AUTHORIZATION_SCHEMES):
+            if scheme[1].lower() in AUTHORIZATION_SCHEMES:
+                parts.append(scheme[0])
+            position = scheme.end()
+        position = credential_end(value, position)
+        parts.append("[redacted]")
     parts.append(value[position:])
     return "".join(parts)
-
-
-def redact_authorization(match: re.Match[str]) -> str:
-    scheme = match.group("scheme")
-    prefix = match.group("name") + match.group("separator")
-    if scheme and scheme.lower() in AUTHORIZATION_SCHEMES:
-        return prefix + scheme + " [redacted]"
-    return prefix + "[redacted]"
 
 
 def redact_bearer(match: re.Match[str]) -> str:
@@ -514,9 +524,8 @@ def redact_bearer(match: re.Match[str]) -> str:
 def sanitize(text: Any, limit: int = 360) -> str:
     value = " ".join(str(text or "").split())
     value = URI_USERINFO.sub(r"\1[redacted]@", value)
-    value = AUTHORIZATION.sub(redact_authorization, value)
-    value = BEARER_TOKEN.sub(redact_bearer, value)
     value = redact_assignments(value)
+    value = BEARER_TOKEN.sub(redact_bearer, value)
     if len(value) > limit:
         return value[: limit - 3] + "..."
     return value

@@ -1420,6 +1420,8 @@ class ResticStatusTest(unittest.TestCase):
             'password=amp&tail"quote-tail': ["amp", "tail", "quote-tail"],
             'msg="server returned {\\"token\\":\\"escaped-secret\\"}"': ["escaped-secret"],
             'Authorization: "Token scheme-secret"': ["scheme-secret"],
+            'Authorization: "Bearer first second"': ["first", "second"],
+            json.dumps({"msg": json.dumps({"Authorization": "Basic first second"})}): ["first", "second"],
             "Authorization: SharedKey account:shared-secret": ["shared-secret"],
         }
         for message, secrets in cases.items():
@@ -1446,6 +1448,45 @@ class ResticStatusTest(unittest.TestCase):
         self.assertNotIn("\\", sanitized)
         self.assertIn("[redacted]", sanitized)
         self.assertLess(elapsed, 1)
+
+    def test_credential_keys_hide_the_whole_authentication_value(self):
+        for key in ("X-Auth-Token: ", "access_token=", "token: ", "secret=", "api_key="):
+            for scheme in ("Bearer", "Basic", "Token"):
+                with self.subTest(key=key, scheme=scheme):
+                    text = restic_status.sanitize(f"{key}{scheme} private-value status=failed")
+                    self.assertNotIn("private-value", text)
+                    self.assertIn("[redacted]", text)
+                    self.assertIn("status=failed", text)
+
+    def test_nested_json_hides_secrets_at_each_escape_depth(self):
+        for name in ("password", "token", "Authorization"):
+            message = json.dumps({name: 'first "second" third\\', "status": "failed"})
+            for depth in range(5):
+                with self.subTest(name=name, depth=depth):
+                    result = restic_status.sanitize(message, len(message) + 20)
+                    for part in ("first", "second", "third"):
+                        self.assertNotIn(part, result)
+                    self.assertIn("[redacted]", result)
+                    self.assertIn("failed", result)
+                message = json.dumps({"msg": message})
+
+    def test_redaction_preserves_json_delimiters_and_handles_long_runs_before_urls(self):
+        self.assertEqual(restic_status.sanitize('{"Authorization": "Bearer first second"}'),
+                         '{"Authorization": [redacted]}')
+        text = "a-" * 15000 + " rest:https://user:password@example.test"
+        started = time.perf_counter()
+        self.assertTrue(restic_status.sanitize(text, len(text)).endswith("https://[redacted]@example.test"))
+        self.assertLess(time.perf_counter() - started, 1)
+
+    def test_journal_redacts_whole_credentials_inside_escaped_json(self):
+        for secret in ("first second third", 'first "second" third', "first,second;third", "first\\"):
+            with self.subTest(secret=secret):
+                message = json.dumps({"error": json.dumps({"password": secret, "status": "failed"})})
+                line = json.dumps({"MESSAGE": message})
+                runner = FakeRunner()
+                with patch.object(runner, "run", return_value=subprocess.CompletedProcess([], 0, line, "")):
+                    [redacted] = restic_status.journal_tail("test.service", 1, runner, 5)
+                self.assertEqual(redacted, r'{"error": "{\"password\": [redacted], \"status\": \"failed\"}"}')
 
     def test_monotonic_timer_deadline_is_converted_to_wall_clock_time(self):
         self.assertAlmostEqual(
