@@ -2025,7 +2025,7 @@ def cache_key(job: dict[str, Any]) -> str:
     }
     # Only present when set, so file-based jobs keep the key they had before
     # repository locations and password commands existed.
-    for key in ("repository", "passwordCommand"):
+    for key in ("repository", "passwordCommand", "discoveryError"):
         if job.get(key):
             relevant[key] = job[key]
     return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()

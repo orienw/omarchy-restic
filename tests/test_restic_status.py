@@ -925,6 +925,20 @@ class ResticStatusTest(unittest.TestCase):
                     restic_status.restic_base(job, self.config, self.cache)
                 self.assertTrue(job["discoveryError"])
 
+    def test_unresolved_tag_and_untagged_job_never_share_repository_cache(self):
+        config = self.root / "missing.json"
+        script = self.discovery_script()
+        original = script.read_text()
+        for tag, expected in (("", "healthy"), ("--tag $MISSING_RESTIC_TEST_TAG", "attention"), ("", "healthy")):
+            with self.subTest(tag=tag):
+                script.write_text(original.replace("--tag documents", tag))
+                runner = DiscoveryRunner(script)
+                report = self.collect(runner, config_path=config)
+                self.assertEqual(report["overallStatus"], expected)
+                self.assertEqual(any("snapshots" in cmd for cmd, _ in runner.calls), not tag)
+                if tag:
+                    self.assertIn("all backup tags", report["jobs"][0]["statusText"])
+
     def test_discovery_prefers_files_over_repository_url_and_password_command(self):
         environment = self.root / "restic.env"
         environment.write_text(
