@@ -81,13 +81,12 @@ BEARER_TOKEN = re.compile(
     r"(?i)\b(?P<scheme>bearer)\s+(?P<value>[A-Za-z0-9._~+/=-]+)"
 )
 FUNCTION_HEADER = re.compile(
-    r"^\s*(?:function\s+[^\s(){}]+(?:\s*\(\s*\))?|[A-Za-z_][A-Za-z0-9_-]*\s*\(\s*\))\s*\{?\s*$"
+    r"^\s*(?:function\s+([^\s(){}]+)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\))\s*(?=\{|$)"
 )
 SHELL_PARAMETER = re.compile(r"\$\{([^{}]+)\}")
 SHELL_VARIABLE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
-SHELL_ASSIGNMENT = re.compile(
-    r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$"
-)
+SHELL_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+SHELL_SUBSTITUTION = re.compile(r"\$\([^()]*\)|`[^`]*`")
 EXEC_PATH = re.compile(r"(?:^|[ {;])path=([^ ;}]+)")
 EXEC_ARGV = re.compile(r"argv\[\]=(.*?)\s+;\s+(?:ignore_errors|start_time)=")
 EXEC_ENTRY = re.compile(
@@ -687,7 +686,11 @@ def shell_token(raw: str) -> str | None:
     return tokens[0] if len(tokens) == 1 else None
 
 
-def expand_static_value(raw: str, variables: dict[str, str]) -> str | None:
+# None marks a declared value that cannot be resolved without executing code.
+Variables = dict[str, str | None]
+
+
+def expand_static_value(raw: str, variables: Variables) -> str | None:
     value = shell_token(raw)
     if value is None or "$(" in value or "`" in value:
         return None
@@ -701,6 +704,8 @@ def expand_static_value(raw: str, variables: dict[str, str]) -> str | None:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             return None
         replacement = variables.get(name, "")
+        if replacement is None:
+            return None
         if separator and not replacement:
             replacement = fallback
         elif not separator and name not in variables:
@@ -714,10 +719,11 @@ def expand_static_value(raw: str, variables: dict[str, str]) -> str | None:
     def replace_variable(match: re.Match[str]) -> str:
         nonlocal unresolved
         name = match.group(1)
-        if name not in variables:
+        replacement = variables.get(name)
+        if replacement is None:
             unresolved = True
             return match.group(0)
-        return variables[name]
+        return replacement
 
     value = SHELL_VARIABLE.sub(replace_variable, value)
     if unresolved or "$" in value:
@@ -732,49 +738,10 @@ def static_variables() -> dict[str, str]:
     return variables
 
 
-# Returns every name assigned, including ones whose value is not static.
-def parse_assignments(text: str, variables: dict[str, str]) -> set[str]:
-    names = set()
-    for line in text.replace("\\\n", " ").split("\n"):
-        match = SHELL_ASSIGNMENT.match(line)
-        if not match:
-            continue
-        names.add(match.group(1))
-        value = expand_static_value(match.group(2), variables)
-        if value is not None:
-            variables[match.group(1)] = value
-    return names
-
-
-# A script runs in order, so an assignment after the backup command cannot
-# change it, unless the backup is in a function, which runs where it is
-# called. There a later assignment counts if nothing set it before.
-def parse_script_assignments(text: str, variables: dict[str, str]) -> None:
-    lines = text.replace("\\\n", " ").split("\n")
-    end = next((
-        index
-        for index, line in enumerate(lines)
-        if any(backup_command_segment(tokens) for tokens in shell_command_segments(line))
-    ), len(lines))
-    earlier = parse_assignments("\n".join(lines[:end]), variables)
-    in_function = False
-    for line in lines[:end]:
-        if FUNCTION_HEADER.match(line):
-            in_function = True
-        elif line.lstrip().startswith("}"):
-            in_function = False
-    if not in_function:
-        return
-    later = dict(variables)
-    for name in parse_assignments("\n".join(lines[end:]), later) - earlier:
-        if name in later:
-            variables[name] = later[name]
-
-
 ENVIRONMENT_FILE_ESCAPES = "\\\"$`"
 
 
-def parse_environment_file(text: str, variables: dict[str, str]) -> None:
+def parse_environment_file(text: str, variables: Variables) -> None:
     # systemd's rules rather than the shell's: no variable expansion, quotes
     # only open at the start of a value, a backslash escapes the next
     # character and joins lines, an unquoted value runs to the end of the
@@ -871,7 +838,7 @@ def parse_environment_file(text: str, variables: dict[str, str]) -> None:
         push()
 
 
-def parse_environment(value: str, variables: dict[str, str]) -> None:
+def parse_environment(value: str, variables: Variables) -> None:
     try:
         entries = shlex.split(value, comments=False, posix=True)
     except ValueError:
@@ -880,9 +847,7 @@ def parse_environment(value: str, variables: dict[str, str]) -> None:
         key, separator, raw = entry.partition("=")
         if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
             continue
-        expanded = expand_static_value(shlex.quote(raw), variables)
-        if expanded is not None:
-            variables[key] = expanded
+        variables[key] = expand_static_value(shlex.quote(raw), variables)
 
 
 def read_static_text(path: Path) -> str:
@@ -895,7 +860,7 @@ def read_static_text(path: Path) -> str:
     return "" if "\0" in text else text
 
 
-def environment_file_paths(value: str, variables: dict[str, str]) -> list[Path]:
+def environment_file_paths(value: str, variables: Variables) -> list[Path]:
     paths: list[Path] = []
     for match in ENVIRONMENT_FILE.finditer(value):
         raw = match.group(1) or match.group(2) or ""
@@ -936,29 +901,26 @@ def read_wrapper_script(path: Path) -> str:
     return text
 
 
-def wrapper_text(exec_path: str, argv: str) -> str:
-    try:
-        tokens = shlex.split(argv, comments=False, posix=True)
-    except ValueError:
-        tokens = []
-
-    candidates = [(exec_path, False)]
+def wrapper_scripts(tokens: list[str]) -> dict[str, str]:
+    candidates = [(tokens[0], False)]
     index = command_index(tokens)
     if index is not None:
         candidates.append((tokens[index], False))
-        operand = shell_operand(tokens)
+        operand = shell_operand(tokens, index)
         if operand and operand[0] == "script":
-            candidates.append((operand[1], False))
+            candidates.append((tokens[operand[1]], False))
         elif operand:
             # A shell command can run its wrapper after setup or guard commands,
             # and a guard may skip a command whose file does not exist.
-            candidates.extend(
-                (nested[nested_index], True)
-                for nested in shell_command_segments(operand[1])
-                if (nested_index := command_index(nested)) is not None
-            )
+            for _, nested in shell_command_segments(tokens[operand[1]]):
+                nested_index = command_index(nested)
+                if nested_index is not None:
+                    script = shell_operand(nested, nested_index)
+                    if script and script[0] == "script":
+                        nested_index = script[1]
+                    candidates.append((nested[nested_index], True))
 
-    texts = []
+    scripts = {}
     seen: set[Path] = set()
     for raw, optional in candidates:
         if not raw.startswith("/"):
@@ -968,13 +930,19 @@ def wrapper_text(exec_path: str, argv: str) -> str:
             continue
         seen.add(path)
         if text := read_wrapper_script(path):
-            texts.append(text)
-    return "\n".join(texts)
+            scripts[raw] = text
+    return scripts
 
 
-def shell_command_segments(text: str) -> list[list[str]]:
-    segments: list[list[str]] = []
+def shell_command_segments(text: str) -> list[tuple[str, list[str]]]:
+    segments: list[tuple[str, list[str]]] = []
     for line in text.replace("\\\n", " ").split("\n"):
+        # Treat a substitution as one unresolved part of a word. Otherwise
+        # its parentheses split off later arguments such as --dry-run.
+        for _ in range(16):
+            line, replaced = SHELL_SUBSTITUTION.subn("$?", line)
+            if not replaced:
+                break
         lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
         lexer.whitespace_split = True
         lexer.commenters = "#"
@@ -984,15 +952,17 @@ def shell_command_segments(text: str) -> list[list[str]]:
             continue
 
         segment: list[str] = []
+        operator = ""
         for token in tokens:
             if token and all(character in ";&|()" for character in token):
                 if segment:
-                    segments.append(segment)
+                    segments.append((operator, segment))
                     segment = []
+                operator = token
             else:
                 segment.append(token)
         if segment:
-            segments.append(segment)
+            segments.append((operator, segment))
     return segments
 
 
@@ -1016,10 +986,10 @@ def command_index(tokens: list[str]) -> int | None:
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
+        if SHELL_ASSIGNMENT.match(token):
             index += 1
             continue
-        if token in {"!", "command", "elif", "exec", "if", "then", "time"}:
+        if token in {"!", "command", "do", "elif", "else", "exec", "if", "then", "time"}:
             index += 1
             continue
 
@@ -1029,9 +999,7 @@ def command_index(tokens: list[str]) -> int | None:
         options_with_values, positional_arguments = wrapper
         index = option_end(tokens, index + 1, options_with_values)
         if Path(token).name == "env":
-            while index < len(tokens) and re.fullmatch(
-                r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[index]
-            ):
+            while index < len(tokens) and SHELL_ASSIGNMENT.match(tokens[index]):
                 index += 1
         else:
             index += positional_arguments
@@ -1046,9 +1014,8 @@ def restic_command_token(value: str) -> bool:
     )
 
 
-# What a shell invocation runs: ("command", text) for -c, else ("script", path).
-def shell_operand(tokens: list[str]) -> tuple[str, str] | None:
-    index = command_index(tokens)
+# The index of the shell's command string (-c) or script path.
+def shell_operand(tokens: list[str], index: int | None) -> tuple[str, int] | None:
     if index is None or Path(tokens[index]).name not in SHELL_INTERPRETERS:
         return None
     index += 1
@@ -1056,7 +1023,7 @@ def shell_operand(tokens: list[str]) -> tuple[str, str] | None:
     while index < len(tokens):
         token = tokens[index]
         if token == "--":
-            return ("script", tokens[index + 1]) if index + 1 < len(tokens) else None
+            return ("script", index + 1) if index + 1 < len(tokens) else None
         if token.startswith("--"):
             option = token.split("=", 1)[0]
             index += 1
@@ -1067,25 +1034,17 @@ def shell_operand(tokens: list[str]) -> tuple[str, str] | None:
             # Each o or O in a cluster like -euo takes the next argument.
             index += 1 + sum(character in "oO" for character in token[1:])
             if token[0] == "-" and "c" in token[1:]:
-                return ("command", " ".join(tokens[index:])) if index < len(tokens) else None
+                return "command", index
             continue
-        return ("script", token)
+        return ("script", index)
     return None
 
 
-def shell_command_argument(tokens: list[str]) -> str | None:
-    operand = shell_operand(tokens)
-    return operand[1] if operand and operand[0] == "command" else None
-
-
-# Inline assignments, executable and flags for a backup that writes snapshots.
+# Assignments in effect, executable and flags for a backup that writes snapshots.
 BackupInvocation = tuple[list[str], str, dict[str, str]]
 
 
-def snapshot_backup(tokens: list[str]) -> BackupInvocation | None:
-    index = command_index(tokens)
-    if index is None or not restic_command_token(tokens[index]):
-        return None
+def snapshot_backup(tokens: list[str], index: int) -> BackupInvocation | None:
     args = iter(tokens[index + 1:])
     backup = False
     flags: dict[str, str] = {}
@@ -1127,39 +1086,141 @@ def snapshot_backup(tokens: list[str]) -> BackupInvocation | None:
         for flag in ("--dry-run", "--help", "--version")
     ):
         return None
-    return leading_assignments(tokens), tokens[index], flags
+    return leading_assignments(tokens, index), tokens[index], flags
 
 
-def leading_assignments(tokens: list[str]) -> list[str]:
+def leading_assignments(tokens: list[str], index: int) -> list[str]:
+    return [token for token in tokens[:index] if SHELL_ASSIGNMENT.match(token)]
+
+
+def backup_segment(
+    tokens: list[str], scripts: dict[str, str], allow_shell: bool,
+    functions: dict[str, BackupInvocation] | None = None,
+) -> BackupInvocation | None:
     index = command_index(tokens)
-    return [token for token in tokens[:index] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token)]
-
-
-def backup_command_segment(tokens: list[str]) -> BackupInvocation | None:
-    if segment := snapshot_backup(tokens):
-        return segment
-    command = shell_command_argument(tokens)
-    if command is None:
+    if index is None:
         return None
-    found = next(filter(None, map(snapshot_backup, shell_command_segments(command))), None)
-    # Assignments in front of the shell reach the backup it runs.
+    if restic_command_token(tokens[index]):
+        return snapshot_backup(tokens, index)
+    operand = shell_operand(tokens, index)
+    if functions and tokens[index] in functions:
+        found = functions[tokens[index]]
+    elif allow_shell and operand and operand[0] == "command" and operand[1] < len(tokens):
+        found = script_backup(tokens[operand[1]], scripts, allow_shell=False)
+    else:
+        path = tokens[operand[1]] if operand and operand[0] == "script" else tokens[index]
+        if path not in scripts:
+            return None
+        # Only the calling shell's environment reaches a wrapper. Assignments
+        # in a separate setup script do not carry over to the next script.
+        found = script_backup(scripts[path])
     if not found:
         return None
     assignments, executable, flags = found
-    return leading_assignments(tokens) + assignments, executable, flags
+    return leading_assignments(tokens, index) + assignments, executable, flags
 
 
-def restic_backup_invocation(exec_text: str, script_text: str) -> BackupInvocation | None:
-    return next((
-        segment
-        for text in [argv for _, argv in exec_entries(exec_text)] + [script_text]
-        for tokens in shell_command_segments(text)
-        if (segment := backup_command_segment(tokens))
-    ), None)
+def shell_assignments(tokens: list[str]) -> list[str]:
+    if tokens[0] == "unset":
+        # An explicitly cleared source must not fall back to the session.
+        return [name + "=" for name in tokens[1:] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)]
+    if tokens[0] in {"declare", "export", "local", "readonly", "typeset"}:
+        return [token for token in tokens[1:] if SHELL_ASSIGNMENT.match(token)]
+    return tokens if all(SHELL_ASSIGNMENT.match(token) for token in tokens) else []
 
 
-def restic_backup_command(exec_text: str, script_text: str) -> bool:
-    return restic_backup_invocation(exec_text, script_text) is not None
+def script_backup(
+    text: str, scripts: dict[str, str] | None = None, *, allow_shell: bool = True,
+) -> BackupInvocation | None:
+    # Walk the same commands for both assignments and the backup. A line can
+    # contain several commands, and a quoted value can contain a semicolon.
+    assignments: list[str] = []
+    functions: dict[str, BackupInvocation] = {}
+    setup: dict[str, list[str]] = {}
+    function = ""
+    depth = 0
+    branches = 0
+    local: list[str] = []
+    for line in text.replace("\\\n", " ").split("\n"):
+        if header := FUNCTION_HEADER.match(line):
+            function = header.group(1) or header.group(2)
+            setup[function] = []
+            depth = 0
+            local = []
+            line = line[header.end():]
+        simple_assignment = False
+        for operator, tokens in shell_command_segments(line):
+            while tokens and tokens[0] in {"then", "else", "do", "{", "}"}:
+                prefix = tokens.pop(0)
+                if function and prefix == "{":
+                    depth += 1
+                elif function and prefix == "}":
+                    depth -= 1
+                    if depth <= 0:
+                        function = ""
+            if not tokens:
+                continue
+            if tokens[0] in {"if", "for", "while", "until", "case"}:
+                branches += 1
+            elif tokens[0] in {"fi", "done", "esac"}:
+                branches = max(0, branches - 1)
+            conditional = branches or operator == "||" or (operator == "&&" and not simple_assignment)
+            simple_assignment = False
+            if changes := shell_assignments(tokens):
+                simple_assignment = bool(SHELL_ASSIGNMENT.match(tokens[0])) and not conditional
+            elif tokens[0] in setup and tokens[0] not in functions:
+                # A setup function changes the caller's environment at its call
+                # site. Its local variables stay inside the function.
+                changes = setup[tokens[0]]
+            if changes:
+                # We cannot know which branch ran. Invalidate only the names it
+                # can change, so an unrelated conditional doesn't hide the job.
+                if conditional:
+                    changes = [entry.partition("=")[0] + "=$?" for entry in changes]
+                if function:
+                    local.extend(changes)
+                    if tokens[0] not in {"local", "declare", "typeset"} or "-g" in tokens:
+                        setup[function].extend(changes)
+                else:
+                    assignments.extend(changes)
+                continue
+            found = backup_segment(tokens, scripts or {}, allow_shell, functions)
+            if found:
+                inline, executable, flags = found
+                if function:
+                    functions.setdefault(function, (local + inline, executable, flags))
+                else:
+                    return assignments + inline, executable, flags
+    # A call inside more complex shell control flow may not be recognizable.
+    if functions:
+        inline, executable, flags = next(iter(functions.values()))
+        return assignments + inline, executable, flags
+    return None
+
+
+def exec_backup(path: str, argv: str) -> BackupInvocation | None:
+    # systemctl joins argv without quoting the operand of sh -c. Stop lexing
+    # at that option, before comments or quotes in its body can affect argv.
+    lexer = shlex.shlex(argv, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    tokens: list[str] = []
+    try:
+        for token in lexer:
+            tokens.append(path if not tokens and path else token)
+            if token.startswith("-") and "c" in token:
+                operand = shell_operand(tokens, command_index(tokens))
+                if operand and operand[0] == "command":
+                    while len(tokens) < operand[1]:
+                        tokens.append(next(lexer))
+                    body = lexer.instream.read().lstrip()
+                    tokens.append(shell_token(body) or body)
+                    break
+    except (ValueError, StopIteration):
+        return None
+    if not tokens:
+        return None
+    return backup_segment(tokens, wrapper_scripts(tokens), True)
 
 
 def discovered_name(description: str, service: str) -> str:
@@ -1294,7 +1355,7 @@ def timer_services(timer: str, properties: dict[str, str]) -> list[str]:
 
 def discovered_source(
     flags: dict[str, str],
-    variables: dict[str, str],
+    variables: Variables,
     file_flag: str,
     other_flag: str,
     file_variable: str,
@@ -1307,12 +1368,12 @@ def discovered_source(
         return expand_static_value(shlex.quote(flags[file_flag]), variables) or "", ""
     if other_flag in flags:
         return "", expand_static_value(shlex.quote(flags[other_flag]), variables) or ""
-    for scope in (variables, os.environ):
-        if scope.get(file_variable):
-            return scope[file_variable], ""
-        if scope.get(other_variable):
-            return "", scope[other_variable]
-    return "", ""
+    # Even an empty or dynamic assignment supersedes the session value.
+    scope = variables if file_variable in variables or other_variable in variables else os.environ
+    file = scope.get(file_variable, "")
+    if file != "":
+        return file or "", ""
+    return "", scope.get(other_variable) or ""
 
 
 def discovered_job(
@@ -1323,25 +1384,19 @@ def discovered_job(
     description = properties.get("Description", "")
     exec_text = properties.get("ExecStart", "")
     entries = exec_entries(exec_text)
-    script_text = "\n".join(
-        text
-        for path, arguments in entries
-        if (text := wrapper_text(path, arguments))
-    )
-    invocation = restic_backup_invocation(exec_text, script_text)
+    invocation = next((found for path, argv in entries if (found := exec_backup(path, argv))), None)
     if invocation is None:
         return None
-    inline_assignments, command, flags = invocation
+    assignments, command, flags = invocation
 
-    variables = {
+    variables: Variables = {
         name: value for name, value in static_variables().items() if name not in RESTIC_SOURCE_VARIABLES
     }
     parse_environment(properties.get("Environment", ""), variables)
     environment_files = environment_file_paths(properties.get("EnvironmentFiles", ""), variables)
     for path in environment_files:
         parse_environment_file(read_static_text(path), variables)
-    parse_script_assignments(script_text, variables)
-    parse_environment(shlex.join(inline_assignments), variables)
+    parse_environment(shlex.join(assignments), variables)
 
     repository, repository_location = discovered_source(
         flags, variables, "--repository-file", "--repo",

@@ -955,6 +955,136 @@ class ResticStatusTest(unittest.TestCase):
         job = restic_status.discovered_job("backup.service", "backup.timer", properties)
         self.assertEqual(job["restic"], "/usr/bin/restic")
 
+    def test_assignments_follow_commands_in_scripts_and_shell_operands(self):
+        unit = "RESTIC_REPOSITORY=/srv/old RESTIC_PASSWORD_COMMAND=lookup"
+        script = self.root / "backup.sh"
+        for body in (
+            'export RESTIC_REPOSITORY="/srv/new; repo"; restic backup /home; export RESTIC_REPOSITORY=/srv/after',
+            'ROOT="/srv/new; repo" && export RESTIC_REPOSITORY="$ROOT" && restic backup /home',
+            'export RESTIC_REPOSITORY="/srv/new; repo" RESTIC_PASSWORD_COMMAND=lookup\nrestic backup /home',
+            'sh -c \'export RESTIC_REPOSITORY="/srv/new; repo"; restic backup /home\'',
+            'export RESTIC_REPOSITORY=/srv/first\nsave() {\n  restic backup /home\n}\n'
+            'export RESTIC_REPOSITORY="/srv/new; repo"; save; export RESTIC_REPOSITORY=/srv/after',
+            'save() {\n  restic backup /home\n}\n'
+            'RESTIC_REPOSITORY="/srv/new; repo" save; export RESTIC_REPOSITORY=/srv/after',
+        ):
+            with self.subTest(body=body):
+                script.write_text("#!/bin/sh\n" + body)
+                job = self.discover(str(script), unit)
+                self.assertEqual(job["discoveryError"], "")
+                self.assertEqual(job["repository"], "/srv/new; repo")
+        for command in (
+            '/bin/sh -c export RESTIC_REPOSITORY="/srv/new;  repo"; restic backup /home',
+            """/bin/sh -c 'export RESTIC_REPOSITORY="/srv/new;  repo"; restic backup /home'""",
+            '/usr/bin/restic --repo "/srv/new;  repo" backup /home',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.discover(command, unit)["repository"], "/srv/new;  repo")
+
+    def test_separate_wrappers_do_not_share_assignments(self):
+        setup = self.root / "prepare"
+        backup = self.root / "backup"
+        setup.write_text("#!/bin/sh\nexport RESTIC_REPOSITORY=/srv/unrelated\n")
+        backup.write_text("#!/bin/sh\nrestic backup /home\n")
+        unit = "RESTIC_REPOSITORY=/srv/unit RESTIC_PASSWORD_COMMAND=lookup"
+        self.assertEqual(self.discover(f"/bin/sh -c {setup} && {backup}", unit)["repository"], "/srv/unit")
+        self.assertEqual(self.discover(
+            f"/bin/sh -c {setup}; export RESTIC_REPOSITORY=/srv/new; {backup}", unit,
+        )["repository"], "/srv/new")
+        self.assertEqual(self.discover(
+            f"/bin/sh -c 'exec /bin/bash {backup}'", unit,
+        )["repository"], "/srv/unit")
+
+    def test_setup_functions_apply_at_the_call_and_keep_locals_private(self):
+        script = self.root / "backup.sh"
+        unit = "RESTIC_REPOSITORY=/srv/unit RESTIC_PASSWORD_COMMAND=lookup"
+        setup = "configure() {\n  export RESTIC_REPOSITORY=/srv/func\n}\n"
+        for body, expected in (
+            ("configure\nrestic backup /home", "/srv/func"),
+            ("run() {\n  restic backup /home\n}\nconfigure\nrun", "/srv/func"),
+            ("save() { restic backup /home; }\nconfigure; save", "/srv/func"),
+            ("configure; export RESTIC_REPOSITORY=/srv/new; restic backup /home", "/srv/new"),
+            ("restic backup /home; configure", "/srv/unit"),
+            ("private() { local RESTIC_REPOSITORY=/srv/local; }\nprivate; restic backup /home", "/srv/unit"),
+        ):
+            with self.subTest(body=body):
+                script.write_text("#!/bin/bash\n" + setup + body)
+                self.assertEqual(self.discover(str(script), unit)["repository"], expected)
+
+    def test_conditional_assignments_do_not_guess_which_repository_was_used(self):
+        script = self.root / "backup.sh"
+        unit = "RESTIC_REPOSITORY=/srv/unit RESTIC_PASSWORD_COMMAND=lookup"
+        for body in (
+            '[ -n "$RESTIC_REPOSITORY" ] || export RESTIC_REPOSITORY=/srv/fallback',
+            "prepare && export RESTIC_REPOSITORY=/srv/new",
+            "if check; then export RESTIC_REPOSITORY=/srv/new; fi",
+            "if check; then true; else readonly RESTIC_REPOSITORY=/new; fi",
+            "for i in $ITEMS; do declare -x RESTIC_REPOSITORY=/new; done",
+            'case "$MODE" in\n a) export RESTIC_REPOSITORY=/a ;;\n b) export RESTIC_REPOSITORY=/b ;;\nesac',
+        ):
+            with self.subTest(body=body):
+                script.write_text("#!/bin/bash\n" + body + "\nrestic backup /home")
+                job = self.discover(str(script), unit)
+                self.assertEqual(job["repository"], "")
+                self.assertIn("RESTIC_REPOSITORY", job["discoveryError"])
+                script.write_text("#!/bin/bash\n" + body + "\nrestic -r /known backup /home")
+                self.assertEqual(self.discover(str(script), unit)["repository"], "/known")
+
+    def test_shell_command_preserves_quoted_prefix_and_ignores_comments(self):
+        for argv in (
+            "/bin/sh -c # don't skip\nrestic backup /home",
+            "/bin/sh -c restic backup /home # John's files",
+            "/bin/bash -euoc pipefail restic backup /home",
+        ):
+            with self.subTest(argv=argv):
+                self.assertIsNotNone(restic_status.exec_backup(argv.split()[0], argv))
+        job = self.discover('/usr/bin/env RESTIC_REPOSITORY="/srv/a b" /bin/sh -c restic backup /home')
+        self.assertEqual(job["repository"], "/srv/a b")
+
+    def test_wrapper_declarations_and_unset_replace_earlier_sources(self):
+        script = self.root / "backup.sh"
+        unit = "RESTIC_REPOSITORY_FILE=/old/repo RESTIC_REPOSITORY=/old RESTIC_PASSWORD_COMMAND=lookup"
+        for body in (
+            "readonly RESTIC_REPOSITORY=/new; restic backup /home",
+            "declare -x RESTIC_REPOSITORY=/new; restic backup /home",
+            "save() {\n  local RESTIC_REPOSITORY=/new\n  restic backup /home\n}\nsave",
+            "save()\n{\n  {\n    true\n  }\n  restic backup /home\n}\nexport RESTIC_REPOSITORY=/new\nsave",
+        ):
+            with self.subTest(body=body):
+                script.write_text("#!/bin/bash\nunset RESTIC_REPOSITORY_FILE\n" + body)
+                job = self.discover(str(script), unit)
+                self.assertEqual(job["repositoryFile"], "")
+                self.assertEqual(job["repository"], "/new")
+
+    def test_command_substitutions_cannot_hide_later_backup_flags(self):
+        for value in ("$(echo foo)", "$(echo $(hostname) | cut -b1)", "`echo foo`"):
+            with self.subTest(value=value):
+                command = "restic backup --exclude=" + value
+                self.assertIsNone(restic_status.script_backup(command + " --dry-run /home"))
+                _, _, flags = restic_status.script_backup(command + " --tag prod /home")
+                self.assertEqual(flags["--tag"], "prod")
+        script = self.root / "backup.sh"
+        script.write_text("#!/bin/bash\nrestic --repo=$(get_repo) backup /home")
+        job = self.discover(str(script), "RESTIC_REPOSITORY=/old RESTIC_PASSWORD_COMMAND=lookup")
+        self.assertIn("RESTIC_REPOSITORY", job["discoveryError"])
+
+    def test_unresolved_assignments_cannot_reuse_earlier_values_or_session_defaults(self):
+        script = self.root / "backup.sh"
+        unit = "RESTIC_REPOSITORY=/srv/old RESTIC_PASSWORD_COMMAND=lookup"
+        for statement, option, missing in (
+            ("export RESTIC_REPOSITORY=$(current_repo)", "", "RESTIC_REPOSITORY"),
+            ("RESTIC_REPOSITORY=`cat /repo`", "", "RESTIC_REPOSITORY"),
+            ("if true; then export RESTIC_REPOSITORY=$(current_repo); fi", "", "RESTIC_REPOSITORY"),
+            ("export RESTIC_REPOSITORY_FILE=$(repo_file)", "", "RESTIC_REPOSITORY"),
+            ('RESTIC_PASSWORD_COMMAND="$MISSING_RESTIC_TEST_CMD"', "", "RESTIC_PASSWORD"),
+            ('TAG=old; TAG=$(hostname)', '--tag "$TAG"', "all backup tags"),
+            ('TAG=old; TAG=$(hostname)', '--tag "${TAG:-default}"', "all backup tags"),
+        ):
+            with self.subTest(statement=statement), patch.dict(os.environ, {"RESTIC_REPOSITORY": "/session"}):
+                script.write_text(f"#!/bin/bash\n{statement}; restic backup {option} /home")
+                job = self.discover(str(script), unit)
+                self.assertIn(missing, job["discoveryError"])
+
     def test_session_settings_apply_only_to_jobs_that_declare_none(self):
         session = {"RESTIC_REPOSITORY_FILE": str(self.repository), "RESTIC_PASSWORD_COMMAND": "session-secret"}
         with patch.dict(os.environ, session):
@@ -1282,10 +1412,10 @@ class ResticStatusTest(unittest.TestCase):
 
         for exec_text, script_text, expected in cases:
             with self.subTest(exec_text=exec_text, script_text=script_text):
-                self.assertEqual(
-                    restic_status.restic_backup_command(exec_text, script_text),
-                    expected,
-                )
+                with patch.object(restic_status, "read_wrapper_script", return_value=script_text):
+                    found = any(restic_status.exec_backup(path, argv)
+                                for path, argv in restic_status.exec_entries(exec_text))
+                self.assertEqual(found or restic_status.script_backup(script_text) is not None, expected)
 
     def test_uninspectable_new_units_do_not_degrade_known_jobs(self):
         script = self.discovery_script()
@@ -1405,7 +1535,7 @@ class ResticStatusTest(unittest.TestCase):
         )
 
         with patch.object(restic_status, "read_wrapper_script") as read_script:
-            self.assertEqual(restic_status.wrapper_text("/usr/bin/restic", argv), "")
+            self.assertIsNotNone(restic_status.exec_backup("/usr/bin/restic", argv))
 
         read_script.assert_not_called()
 
@@ -1422,11 +1552,10 @@ class ResticStatusTest(unittest.TestCase):
             f"/bin/bash -oe pipefail -- {script}",
         ):
             with self.subTest(argv=argv):
-                self.assertEqual(restic_status.wrapper_text("/bin/sh", argv), script.read_text())
+                self.assertIsNotNone(restic_status.exec_backup(argv.split()[0], argv))
 
-        self.assertEqual(
-            restic_status.wrapper_text("/bin/sh", "/bin/sh -c /usr/bin/true; restic backup /home"), ""
-        )
+        argv = "/bin/sh -c /usr/bin/true; restic backup /home"
+        self.assertIsNotNone(restic_status.exec_backup("/bin/sh", argv))
         check = self.root / "check-mount.sh"
         check.write_text("#!/bin/sh\ntest -d /mnt\n")
         missing = self.root / "missing-hook.sh"
@@ -1435,8 +1564,7 @@ class ResticStatusTest(unittest.TestCase):
             f"/bin/sh -c [ -x {missing} ] && {missing}; {script}",
         ):
             with self.subTest(argv=argv):
-                text = restic_status.wrapper_text("/bin/sh", argv)
-                self.assertTrue(restic_status.restic_backup_command("", text))
+                self.assertIsNotNone(restic_status.exec_backup("/bin/sh", argv))
 
     def test_active_backup_defers_repository_refresh(self):
         self.collect(FakeRunner())
