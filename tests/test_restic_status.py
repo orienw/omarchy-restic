@@ -961,6 +961,8 @@ class ResticStatusTest(unittest.TestCase):
         for body in (
             'export RESTIC_REPOSITORY="/srv/new; repo"; restic backup /home; export RESTIC_REPOSITORY=/srv/after',
             'ROOT="/srv/new; repo" && export RESTIC_REPOSITORY="$ROOT" && restic backup /home',
+            'export ROOT="/srv/new; repo" && export RESTIC_REPOSITORY="$ROOT" && restic backup /home',
+            'unset ROOT && ROOT="/srv/new; repo" && export ROOT && export RESTIC_REPOSITORY="$ROOT"; restic backup /home',
             'export RESTIC_REPOSITORY="/srv/new; repo" RESTIC_PASSWORD_COMMAND=lookup\nrestic backup /home',
             'sh -c \'export RESTIC_REPOSITORY="/srv/new; repo"; restic backup /home\'',
             'export RESTIC_REPOSITORY=/srv/first\nsave() {\n  restic backup /home\n}\n'
@@ -1017,6 +1019,7 @@ class ResticStatusTest(unittest.TestCase):
         for body in (
             '[ -n "$RESTIC_REPOSITORY" ] || export RESTIC_REPOSITORY=/srv/fallback',
             "prepare && export RESTIC_REPOSITORY=/srv/new",
+            "prepare && export ROOT=/srv && export RESTIC_REPOSITORY=/srv/new",
             "if check; then export RESTIC_REPOSITORY=/srv/new; fi",
             "if check; then true; else readonly RESTIC_REPOSITORY=/new; fi",
             "for i in $ITEMS; do declare -x RESTIC_REPOSITORY=/new; done",

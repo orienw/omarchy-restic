@@ -1183,11 +1183,14 @@ def backup_segment(
     return leading_assignments(tokens, index) + assignments, executable, flags
 
 
+SHELL_DECLARATIONS = {"declare", "export", "local", "readonly", "typeset"}
+
+
 def shell_assignments(tokens: list[str]) -> list[str]:
     if tokens[0] == "unset":
         # An explicitly cleared source must not fall back to the session.
         return [name + "=" for name in tokens[1:] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)]
-    if tokens[0] in {"declare", "export", "local", "readonly", "typeset"}:
+    if tokens[0] in SHELL_DECLARATIONS:
         return [token for token in tokens[1:] if SHELL_ASSIGNMENT.match(token)]
     return tokens if all(SHELL_ASSIGNMENT.match(token) for token in tokens) else []
 
@@ -1238,7 +1241,9 @@ def script_backup(
             elif tokens[0] in {"fi", "done", "esac"}:
                 branches = max(0, branches - 1)
             conditional = branches or operator == "||" or (operator == "&&" and not simple_assignment)
-            simple_assignment = False
+            # Setting variables succeeds, so a command chained to it with && runs.
+            changes = shell_assignments(tokens)
+            simple_assignment = not conditional and (bool(changes) or tokens[0] in SHELL_DECLARATIONS)
             found = backup_segment(tokens, scripts or {}, allow_shell, functions)
             # A script may capture the output, as in log=$(restic backup /home).
             for command in substituted:
@@ -1251,9 +1256,7 @@ def script_backup(
                     functions.setdefault(function, (local + inline, executable, flags))
                     continue
                 return assignments + inline, executable, flags
-            if changes := shell_assignments(tokens):
-                simple_assignment = bool(SHELL_ASSIGNMENT.match(tokens[0])) and not conditional
-            elif tokens[0] in setup and tokens[0] not in functions:
+            if tokens[0] in setup and tokens[0] not in functions:
                 # A setup function changes the caller's environment at its call
                 # site. Its local variables stay inside the function.
                 changes = setup[tokens[0]]
