@@ -43,6 +43,8 @@ Panel {
   readonly property color dim: Qt.darker(foreground, 1.45)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
+  onOpenedChanged: if (!opened) browser.leave()
+
   function open() {
     browsingJob = null
     controller.show()

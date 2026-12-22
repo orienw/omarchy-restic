@@ -64,7 +64,11 @@ Flickable {
   signal closeRequested()
   signal navigationFocusRequested()
 
-  onVisibleChanged: if (!visible) snapshotPicker.close()
+  onVisibleChanged: {
+    if (visible) return
+    snapshotPicker.close()
+    leave()
+  }
 
   implicitHeight: column.implicitHeight
   contentWidth: width
@@ -93,6 +97,13 @@ Flickable {
     truncated = false
     error = ""
     request({ kind: "snapshots", args: ["snapshots"] })
+  }
+
+  // Nobody is left to read a queued listing, or one that a running query
+  // would lead to.
+  function leave() {
+    session++
+    _pending = null
   }
 
   function request(item) {

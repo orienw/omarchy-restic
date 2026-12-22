@@ -310,6 +310,31 @@ ShellRoot {
           root.fail("a relative-path snapshot did not open at its root: " + browser.path)
           return
         }
+        browser.navigate("/First", "")
+        browser.navigate("/Queued", "")
+        loader.visible = false
+        root.stage = 78
+        return
+      }
+
+      if (root.stage === 78) {
+        if (browser.listings[browser.listingKey("/Queued")]) {
+          root.fail("a queued listing still ran after leaving the browser")
+          return
+        }
+        loader.visible = true
+        browser.open({ id: "home", name: "Home" })
+        loader.visible = false
+        root.stage = 79
+        return
+      }
+
+      if (root.stage === 79) {
+        if (browser.snapshots.length !== 0 || Object.keys(browser.listings).length !== 0) {
+          root.fail("opening a job kept querying after leaving the browser")
+          return
+        }
+        loader.visible = true
         root.stage = 8
         return
       }
