@@ -2391,10 +2391,28 @@ def restic_failure_status(returncode: int) -> str:
     return "busy" if returncode == 11 else "unavailable"
 
 
+def repository_location(job: dict[str, Any]) -> str:
+    if job["repositoryFile"]:
+        return read_static_text(Path(job["repositoryFile"])).strip()
+    return job["repository"]
+
+
+# Services other than the job's own backup that use its repository. A check or
+# prune needs it exclusively and fails while a refresh holds restic's lock.
+def repository_services(job: dict[str, Any], jobs: list[dict[str, Any]]) -> list[str]:
+    location = repository_location(job)
+    services = [job["checkService"]]
+    for other in jobs:
+        if other is not job and location and repository_location(other) == location:
+            services += [other["service"], other["checkService"]]
+    return [service for service in services if service]
+
+
 def collect_repository(
     job: dict[str, Any],
     *,
     active: bool,
+    services: list[str],
     config_path: Path,
     cache_dir: Path,
     cache_seconds: int,
@@ -2419,10 +2437,14 @@ def collect_repository(
             return repository_cache_failure(path, cached, cached_status, message, now, last_run)
         return repository_uncached_failure(path, key, status, message, now, last_run)
 
-    if active:
+    def deferred() -> dict[str, Any]:
+        message = "Refresh deferred while the repository is in use"
         if cached:
-            return repository_from_cache(cached, "deferred", "cache", "Refresh deferred while backup is active")
-        return repository_none("deferred", "Refresh deferred while backup is active")
+            return repository_from_cache(cached, "deferred", "cache", message)
+        return repository_none("deferred", message)
+
+    if active:
+        return deferred()
 
     if not force and cache_is_fresh(cached, now, cache_seconds, last_run):
         return repository_from_cache(
@@ -2451,6 +2473,8 @@ def collect_repository(
         base = restic_base(job, config_path, cache_dir)
     except RepositoryUnavailable as error:
         return failure("unavailable", str(error))
+    if any(service_state(service, runner, timeout)["active"] for service in services):
+        return deferred()
     snapshot_command = base + ["snapshots"]
     if job["tag"]:
         snapshot_command.append("--tag=" + job["tag"])
@@ -2644,6 +2668,7 @@ def evaluate_integrity(
 
 def evaluate_job(
     job: dict[str, Any],
+    jobs: list[dict[str, Any]],
     *,
     config_path: Path,
     cache_dir: Path,
@@ -2659,6 +2684,7 @@ def evaluate_job(
     repository = collect_repository(
         job,
         active=service.get("active", False),
+        services=repository_services(job, jobs),
         config_path=config_path,
         cache_dir=cache_dir,
         cache_seconds=cache_seconds,
@@ -2872,6 +2898,7 @@ def collect_report(
     jobs = [
         evaluate_job(
             job,
+            job_definitions,
             config_path=config_path,
             cache_dir=cache_dir,
             cache_seconds=cache_seconds,

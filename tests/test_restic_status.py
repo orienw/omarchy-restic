@@ -1642,6 +1642,45 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(job["repository"]["snapshotCount"], 2)
         self.assertFalse(any("snapshots" in command or "stats" in command for command, _ in runner.calls))
 
+    def test_refresh_waits_for_every_known_service_using_the_repository(self):
+        class BusyRunner(FakeRunner):
+            busy = ""
+
+            def _systemctl(self, command, unit):
+                self.active = unit == self.busy
+                return super()._systemctl(command, unit)
+
+        config = json.loads(self.config.read_text())
+        [home] = config["jobs"]
+        home["checkService"] = "home-check.service"
+        url = {key: value for key, value in home.items() if key not in {"repositoryFile", "checkService"}}
+        config["jobs"] += [
+            # The same repository, given as a location instead of a file.
+            dict(url, id="docs", service="docs.service", timer="docs.timer", checkService="docs-check.service",
+                 repository="rest:http://backup.example/home"),
+            dict(url, id="other", service="other.service", timer="other.timer",
+                 repository="rest:http://backup.example/other"),
+        ]
+        self.config.write_text(json.dumps(config))
+
+        def states(busy: str, force: bool = True) -> list[str]:
+            runner = BusyRunner()
+            runner.busy = busy
+            jobs = self.collect(runner, force=force)["jobs"]
+            queries = sum("snapshots" in command for command, _ in runner.calls)
+            result = [job["repository"]["status"] for job in jobs]
+            self.assertEqual(queries, 0 if not force else result.count("ready"))
+            self.assertEqual([job["repository"]["snapshotCount"] for job in jobs], [2, 2, 2])
+            return result
+
+        self.assertEqual(states(""), ["ready", "ready", "ready"])
+        for busy in ("restic-home.service", "home-check.service", "docs.service", "docs-check.service"):
+            with self.subTest(busy=busy):
+                self.assertEqual(states(busy), ["deferred", "deferred", "ready"])
+        self.assertEqual(states("other.service"), ["ready", "ready", "deferred"])
+        # Cached data is still current, so nothing waits.
+        self.assertEqual(states("home-check.service", force=False), ["ready", "ready", "ready"])
+
     def test_failed_run_is_attention_and_logs_are_redacted(self):
         report = self.collect(FakeRunner(failed=True))
         job = report["jobs"][0]

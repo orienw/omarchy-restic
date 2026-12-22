@@ -136,7 +136,7 @@ function snapshotCount(job) {
 function repositoryState(job, nowMs) {
   var repository = job && job.repository ? job.repository : null
   if (!repository) return "Not configured"
-  if (repository.status === "deferred") return "Deferred while backup runs"
+  if (repository.status === "deferred") return "Deferred while repository is in use"
   if (repository.status === "busy") return "Repository busy"
   if (repository.status === "unavailable") return "Unavailable"
   if (repository.status === "stale") return "Cached, refresh failed"
