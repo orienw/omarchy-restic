@@ -73,6 +73,8 @@ The plugin discovers restic jobs automatically. It lists user systemd timers, in
 - The restic executable the backup command names, when its path is static
 - All tags on the backup command, including repeated `--tag` flags
 
+Cloud storage credentials are not picked up. If your backup service or script sets them itself, such as `AWS_ACCESS_KEY_ID` in an `EnvironmentFile=`, the job shows a repository error even though its backups succeed, and its snapshots cannot be browsed. The Omarchy shell needs them too. Add them as `export NAME=value` lines in a file under `~/.config/uwsm/env.d/`, then log out and back in. Every app in your session can read variables set there.
+
 Discovery skips dry runs. If a job uses several tags, the panel and snapshot browser only show snapshots that have all of them. For example, `--tag shared --tag home` excludes snapshots tagged only `shared`.
 
 Discovery never sources or executes a backup script. Direct restic commands and static shell assignments are supported. Assignments count in the order the script makes them, so one made after the backup command does not change it, and assignments in front of the command, as in `env RESTIC_REPOSITORY=/srv/restic restic backup`, apply to it. Flags on the restic command beat the unit's environment, and a file beats its alternative. A password command runs as you, the same way restic runs it for the backup service, so it must work from the Omarchy shell's session (for example `secret-tool` with an unlocked keyring). Variables exported in that session count too, so a `RESTIC_PASSWORD_COMMAND` set there is used for any discovered job that declares no password source of its own. The same goes for a repository. Dynamic command construction and unusual credential loading need an override.
