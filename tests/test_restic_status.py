@@ -1068,6 +1068,35 @@ class ResticStatusTest(unittest.TestCase):
         job = self.discover(str(script), "RESTIC_REPOSITORY=/old RESTIC_PASSWORD_COMMAND=lookup")
         self.assertIn("RESTIC_REPOSITORY", job["discoveryError"])
 
+    def test_a_backup_whose_output_is_captured_is_found_with_its_settings(self):
+        script = self.root / "backup.sh"
+        unit = "RESTIC_REPOSITORY=/srv/unit RESTIC_PASSWORD_COMMAND=lookup"
+        export = "export RESTIC_REPOSITORY=/srv/new; "
+        for body, repository in (
+            ("log=$(restic backup --tag prod /home 2>&1)", "/srv/unit"),
+            ('log="$(restic backup --tag prod "$HOME" 2>&1)"', "/srv/unit"),
+            ("log=`restic backup --tag prod /home`", "/srv/unit"),
+            (export + "if ! log=$(restic backup --tag prod /home); then exit 1; fi", "/srv/new"),
+            (export + 'echo "$(date): $(restic backup --tag prod --host $(hostname) /home)"', "/srv/new"),
+            ("log=$(restic backup --tag prod /home); export RESTIC_REPOSITORY=/srv/offsite", "/srv/unit"),
+            ("log=$(" + export + "restic backup --tag prod /home)", "/srv/new"),
+            ("save() {\n  log=$(restic backup --tag prod /home)\n}\n" + export + "save", "/srv/new"),
+            ("save() {\n  restic backup --tag prod /home\n}\n" + export + "log=$(save)", "/srv/new"),
+            ("save() {\n  restic backup --tag prod /home\n}\nnow=$(date)\n" + export + "save", "/srv/new"),
+            ("sh -c '" + export + "log=$(restic backup --tag prod /home)'", "/srv/new"),
+        ):
+            with self.subTest(body=body):
+                script.write_text("#!/bin/bash\n" + body)
+                job = self.discover(str(script), unit)
+                self.assertEqual(job["discoveryError"], "")
+                self.assertEqual((job["repository"], job["tag"]), (repository, "prod"))
+
+        script.write_text("#!/bin/bash\nrestic backup --tag prod /home")
+        self.assertEqual(self.discover(f"/bin/sh -c log=$({script})", unit)["tag"], "prod")
+        for body in ("log=$(restic backup --dry-run /home)", "# log=$(restic backup /home)", "log=$(restic check)"):
+            with self.subTest(body=body):
+                self.assertIsNone(restic_status.script_backup(body))
+
     def test_unresolved_assignments_cannot_reuse_earlier_values_or_session_defaults(self):
         script = self.root / "backup.sh"
         unit = "RESTIC_REPOSITORY=/srv/old RESTIC_PASSWORD_COMMAND=lookup"

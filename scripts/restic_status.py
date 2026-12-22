@@ -19,7 +19,7 @@ import tempfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import IO, Any, Callable
+from typing import IO, Any, Callable, Iterator
 
 
 REPORT_SCHEMA_VERSION = 1
@@ -87,6 +87,7 @@ SHELL_PARAMETER = re.compile(r"\$\{([^{}]+)\}")
 SHELL_VARIABLE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 SHELL_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SHELL_SUBSTITUTION = re.compile(r"\$\([^()]*\)|`[^`]*`")
+HELD_SUBSTITUTION = re.compile(r"\0(\d+)\0")
 EXEC_PATH = re.compile(r"(?:^|[ {;])path=([^ ;}]+)")
 EXEC_ARGV = re.compile(r"argv\[\]=(.*?)\s+;\s+(?:ignore_errors|start_time)=")
 EXEC_ENTRY = re.compile(
@@ -912,7 +913,7 @@ def wrapper_scripts(tokens: list[str]) -> dict[str, str]:
         elif operand:
             # A shell command can run its wrapper after setup or guard commands,
             # and a guard may skip a command whose file does not exist.
-            for _, nested in shell_command_segments(tokens[operand[1]]):
+            for nested in shell_commands(tokens[operand[1]]):
                 nested_index = command_index(nested)
                 if nested_index is not None:
                     script = shell_operand(nested, nested_index)
@@ -934,13 +935,25 @@ def wrapper_scripts(tokens: list[str]) -> dict[str, str]:
     return scripts
 
 
-def shell_command_segments(text: str) -> list[tuple[str, list[str]]]:
-    segments: list[tuple[str, list[str]]] = []
+# Each command's operator, its words, and the commands substituted into them.
+def shell_command_segments(text: str) -> list[tuple[str, list[str], list[str]]]:
+    segments: list[tuple[str, list[str], list[str]]] = []
     for line in text.replace("\\\n", " ").split("\n"):
-        # Treat a substitution as one unresolved part of a word. Otherwise
-        # its parentheses split off later arguments such as --dry-run.
+        # Hold each substitution as one part of a word. Otherwise its
+        # parentheses split off later arguments such as --dry-run.
+        held: list[str] = []
+
+        def hold(match: re.Match[str]) -> str:
+            held.append(match.group(0))
+            return f"\0{len(held) - 1}\0"
+
+        def restore(value: str) -> str:
+            while HELD_SUBSTITUTION.search(value):
+                value = HELD_SUBSTITUTION.sub(lambda match: held[int(match.group(1))], value)
+            return value
+
         for _ in range(16):
-            line, replaced = SHELL_SUBSTITUTION.subn("$?", line)
+            line, replaced = SHELL_SUBSTITUTION.subn(hold, line)
             if not replaced:
                 break
         lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
@@ -951,19 +964,34 @@ def shell_command_segments(text: str) -> list[tuple[str, list[str]]]:
         except ValueError:
             continue
 
+        commands: list[tuple[str, list[str]]] = []
         segment: list[str] = []
         operator = ""
         for token in tokens:
             if token and all(character in ";&|()" for character in token):
                 if segment:
-                    segments.append((operator, segment))
+                    commands.append((operator, segment))
                     segment = []
                 operator = token
             else:
                 segment.append(token)
         if segment:
-            segments.append((operator, segment))
+            commands.append((operator, segment))
+        for operator, words in commands:
+            # Without its $ or backticks, a substitution is an ordinary command.
+            substituted = [
+                restore(held[int(number)])[1:].removesuffix("`")
+                for number in HELD_SUBSTITUTION.findall(" ".join(words))
+            ]
+            segments.append((operator, [restore(word) for word in words], substituted))
     return segments
+
+
+def shell_commands(text: str) -> Iterator[list[str]]:
+    for _, tokens, substituted in shell_command_segments(text):
+        yield tokens
+        for command in substituted:
+            yield from shell_commands(command)
 
 
 def option_end(
@@ -1131,11 +1159,12 @@ def shell_assignments(tokens: list[str]) -> list[str]:
 
 def script_backup(
     text: str, scripts: dict[str, str] | None = None, *, allow_shell: bool = True,
+    caller_functions: dict[str, BackupInvocation] | None = None,
 ) -> BackupInvocation | None:
     # Walk the same commands for both assignments and the backup. A line can
     # contain several commands, and a quoted value can contain a semicolon.
     assignments: list[str] = []
-    functions: dict[str, BackupInvocation] = {}
+    functions = dict(caller_functions or {})
     setup: dict[str, list[str]] = {}
     function = ""
     depth = 0
@@ -1149,7 +1178,7 @@ def script_backup(
             local = []
             line = line[header.end():]
         simple_assignment = False
-        for operator, tokens in shell_command_segments(line):
+        for operator, tokens, substituted in shell_command_segments(line):
             while tokens and tokens[0] in {"then", "else", "do", "{", "}"}:
                 prefix = tokens.pop(0)
                 if function and prefix == "{":
@@ -1166,6 +1195,18 @@ def script_backup(
                 branches = max(0, branches - 1)
             conditional = branches or operator == "||" or (operator == "&&" and not simple_assignment)
             simple_assignment = False
+            found = backup_segment(tokens, scripts or {}, allow_shell, functions)
+            # A script may capture the output, as in log=$(restic backup /home).
+            for command in substituted:
+                found = found or script_backup(
+                    command, scripts, allow_shell=allow_shell, caller_functions=functions
+                )
+            if found:
+                inline, executable, flags = found
+                if function:
+                    functions.setdefault(function, (local + inline, executable, flags))
+                    continue
+                return assignments + inline, executable, flags
             if changes := shell_assignments(tokens):
                 simple_assignment = bool(SHELL_ASSIGNMENT.match(tokens[0])) and not conditional
             elif tokens[0] in setup and tokens[0] not in functions:
@@ -1183,16 +1224,8 @@ def script_backup(
                         setup[function].extend(changes)
                 else:
                     assignments.extend(changes)
-                continue
-            found = backup_segment(tokens, scripts or {}, allow_shell, functions)
-            if found:
-                inline, executable, flags = found
-                if function:
-                    functions.setdefault(function, (local + inline, executable, flags))
-                else:
-                    return assignments + inline, executable, flags
     # A call inside more complex shell control flow may not be recognizable.
-    if functions:
+    if functions and caller_functions is None:
         inline, executable, flags = next(iter(functions.values()))
         return assignments + inline, executable, flags
     return None
