@@ -1758,6 +1758,30 @@ class ResticStatusTest(unittest.TestCase):
         self.assertIn("&part=1 failed", restic_status.sanitize(next(iter(cases))))
         self.assertIn('"status":"fine"', restic_status.sanitize('{"password":"x","status":"fine"}'))
 
+    def test_unescaped_url_passwords_are_redacted_whole(self):
+        for password in ("sec@ret", "sec/ret", "sec?ret", "sec#ret", "s@e/c@ret", "sec:ret", 'sec"ret'):
+            with self.subTest(password=password):
+                self.assertEqual(
+                    restic_status.sanitize(f"open rest:https://user:{password}@nas.example:8000/home failed"),
+                    "open rest:https://[redacted]@nas.example:8000/home failed",
+                )
+        for url in ("http://user:sec/ret@nas:8000/", "http://user:sec?ret@nas/", "http://user:sec"):
+            with self.subTest(url=url):
+                error = f'Fatal: parsing repository location failed: parse "{url}": invalid port ":sec" after host'
+                for message in (error, json.dumps({"message": error})):
+                    redacted = restic_status.sanitize(message)
+                    self.assertNotIn("sec", redacted)
+                    self.assertNotIn("ret", redacted)
+                    self.assertIn("invalid port", redacted)
+        for message in ("Get http://nas:8000/user@laptop: refused", "see https://example.com/a@b and c@d",
+                        '{"url":"https://nas:8000","user":"me"}'):
+            with self.subTest(message=message):
+                self.assertEqual(restic_status.sanitize(message), message)
+        text = "a://b:c/" * 20000
+        started = time.perf_counter()
+        restic_status.sanitize(text, len(text))
+        self.assertLess(time.perf_counter() - started, 1)
+
     def test_redaction_handles_unclosed_quoted_backslash_runs_in_linear_time(self):
         self.assertEqual(
             restic_status.sanitize(r'secret="sec \" ret"'),

@@ -65,7 +65,15 @@ RESTIC_SOURCE_VARIABLES = {
 }
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 # Start only once per possible scheme, even in long error messages without a URL.
-URI_USERINFO = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)[^/@\s]+@", re.IGNORECASE)
+# An unescaped password can contain "@", "/", "?" or "#", so after a colon that
+# no port follows, everything up to the last "@" is a credential.
+URI_USERINFO = re.compile(
+    r"""(?<![a-z0-9+.-])([a-z0-9+.-]+://)"""
+    r"""(?:[^/?#\s:@]*:(?!\d+(?:[/?#"'\s]|$))[^\s"]{1,1024}|[^/?#\s]+)@""",
+    re.IGNORECASE,
+)
+# Restic then reports the part of the password before the "/" as a port.
+URI_INVALID_PORT = re.compile(r"""(://)[^\s"]{1,1024}?(\\*": invalid port \\*":)[^\s"\\]*""")
 # Match from the key itself, including any escaped closing quote.
 ASSIGNMENT_KEY = re.compile(
     r"""(?P<name>\b[A-Za-z0-9_][A-Za-z0-9_-]{0,127})(?:\\*["'])?\s*[:=]\s*"""
@@ -525,6 +533,7 @@ def redact_bearer(match: re.Match[str]) -> str:
 def sanitize(text: Any, limit: int = 360) -> str:
     value = " ".join(str(text or "").split())
     value = URI_USERINFO.sub(r"\1[redacted]@", value)
+    value = URI_INVALID_PORT.sub(r"\1[redacted]\2[redacted]", value)
     value = redact_assignments(value)
     value = BEARER_TOKEN.sub(redact_bearer, value)
     if len(value) > limit:
