@@ -211,6 +211,16 @@ ShellRoot {
           root.fail("a single-file snapshot did not open at its folder with the file selected: " + browser.path)
           return
         }
+        browser.open({ id: "empty", name: "Empty" })
+        root.stage = 60
+        return
+      }
+
+      if (root.stage === 60) {
+        if (browser.selectedName !== "" || browser.folderExists || browser.restoreLabel() !== "Restore") {
+          root.fail("a job without snapshots kept the previous job's selection: " + browser.restoreLabel())
+          return
+        }
         browser.open({ id: "home", name: "Home" })
         root.stage = 61
         return

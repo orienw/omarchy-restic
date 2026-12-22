@@ -8,6 +8,8 @@ if command == "snapshots" and options["--job"] == "single":
     print(json.dumps({"type": "snapshots", "snapshots": [
         {"id": "c" * 64, "shortId": "cccccccc", "time": "2026-08-17T03:30:00Z", "paths": ["/home/test/config.toml"]},
     ]}))
+elif command == "snapshots" and options["--job"] == "empty":
+    print(json.dumps({"type": "snapshots", "snapshots": []}))
 elif command == "snapshots" and options["--job"] == "relative":
     print(json.dumps({"type": "snapshots", "snapshots": [
         {"id": "d" * 64, "shortId": "dddddddd", "time": "2026-08-17T03:30:00Z", "paths": ["/home/test/Relative"]},

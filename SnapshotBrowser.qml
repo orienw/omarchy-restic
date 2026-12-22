@@ -87,7 +87,9 @@ Flickable {
     listings = ({})
     path = "/"
     entries = []
+    folderExists = false
     selectedIndex = -1
+    selectedName = ""
     truncated = false
     error = ""
     request({ kind: "snapshots", args: ["snapshots"] })
