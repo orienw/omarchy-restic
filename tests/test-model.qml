@@ -28,6 +28,12 @@ ShellRoot {
         root.fail("byte formatting failed: " + Model.formatBytes(1073741824))
         return
       }
+      var sizes = [Model.entrySize({ type: "file", size: 0 }), Model.entrySize({ type: "file", size: 2048 }),
+        Model.entrySize({ type: "symlink", size: null })]
+      if (sizes.join("|") !== "0 B|2.00 KiB|") {
+        root.fail("snapshot entry sizes failed: " + sizes.join("|"))
+        return
+      }
       var largeCounts = [1000000, 1234567, 9876543210]
       for (var c = 0; c < largeCounts.length; c++) {
         var largeJob = { repository: {

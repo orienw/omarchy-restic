@@ -493,7 +493,7 @@ Flickable {
             Text {
               id: entryDetail
               textFormat: Text.PlainText
-              text: row.modelData.type === "dir" ? "󰅂" : Model.formatBytes(row.modelData.size)
+              text: row.modelData.type === "dir" ? "󰅂" : Model.entrySize(row.modelData)
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption

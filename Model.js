@@ -73,6 +73,11 @@ function formatBytes(value) {
   return size.toFixed(digits) + " " + units[index]
 }
 
+// restic records a size only for regular files, not for links or pipes.
+function entrySize(entry) {
+  return typeof entry.size === "number" ? formatBytes(entry.size) : ""
+}
+
 function formatDuration(value) {
   var seconds = Number(value)
   if (!isFinite(seconds) || seconds < 0) return "Unknown"
