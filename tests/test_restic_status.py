@@ -1445,6 +1445,10 @@ class ResticStatusTest(unittest.TestCase):
             ("", "restic backup -rnas:/repo -p/new/password /home", True),
             ("", "restic backup /home -- -n", True),
             ("", "restic backup --dry-run /home\nrestic backup /home", True),
+            ("", "until restic backup /home; do sleep 60; done", True),
+            ("", "while ! nice restic backup /home\ndo\n  sleep 60\ndone", True),
+            ("", "until log=$(restic backup /home); do sleep 60; done", True),
+            ("", "until restic unlock; do sleep 60; done", False),
             (prune, "", False),
             ("", "# restic backup\n/usr/bin/restic prune", False),
             (

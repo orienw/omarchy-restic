@@ -1052,7 +1052,7 @@ def command_index(tokens: list[str]) -> int | None:
         if SHELL_ASSIGNMENT.match(token):
             index += 1
             continue
-        if token in {"!", "command", "do", "elif", "else", "exec", "if", "then", "time"}:
+        if token in {"!", "command", "do", "elif", "else", "exec", "if", "then", "time", "until", "while"}:
             index += 1
             continue
 
