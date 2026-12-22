@@ -88,6 +88,7 @@ SHELL_VARIABLE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 SHELL_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SHELL_SUBSTITUTION = re.compile(r"\$\([^()]*\)|`[^`]*`")
 HELD_SUBSTITUTION = re.compile(r"\0(\d+)\0")
+HERE_DOCUMENT = re.compile(r"""(?<!<)<<(-?)[ \t]*["'\\]?([^\s"'\\<>|;&()]+)""")
 EXEC_PATH = re.compile(r"(?:^|[ {;])path=([^ ;}]+)")
 EXEC_ARGV = re.compile(r"argv\[\]=(.*?)\s+;\s+(?:ignore_errors|start_time)=")
 EXEC_ENTRY = re.compile(
@@ -935,6 +936,40 @@ def wrapper_scripts(tokens: list[str]) -> dict[str, str]:
     return scripts
 
 
+# A script's lines without the here-documents it passes to other commands. That
+# text can look like assignments or an unfinished "if".
+def script_lines(text: str) -> Iterator[str]:
+    lines = text.replace("\\\n", " ").split("\n")
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        yield line
+        # A shell runs its here-document as commands.
+        words = re.split(r"[\s;&|()\"'`]+", line)
+        if any(Path(word).name in SHELL_INTERPRETERS for word in words):
+            continue
+        for document in HERE_DOCUMENT.finditer(line):
+            if re.search(r"(?:^|\s)#", line[: document.start()]):
+                break
+            for end in range(index, len(lines)):
+                last = lines[end].lstrip("\t") if document.group(1) else lines[end]
+                if last == document.group(2):
+                    index = end + 1
+                    break
+
+
+# The quote a line leaves open for the next one, if any.
+def open_quote(line: str) -> str:
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    try:
+        list(lexer)
+    except ValueError:
+        return lexer.state if lexer.state in {"'", '"'} else ""
+    return ""
+
+
 # Each command's operator, its words, and the commands substituted into them.
 def shell_command_segments(text: str) -> list[tuple[str, list[str], list[str]]]:
     segments: list[tuple[str, list[str], list[str]]] = []
@@ -1169,8 +1204,17 @@ def script_backup(
     function = ""
     depth = 0
     branches = 0
+    quote = ""
+    branches_before_quote = 0
     local: list[str] = []
-    for line in text.replace("\\\n", " ").split("\n"):
+    for line in script_lines(text):
+        # Quoted text over several lines, such as an awk program, can hold an
+        # "if" that no "fi" closes. It ends with the quote.
+        quoted, quote = quote, open_quote(quote + line)
+        if quoted and not quote:
+            branches = min(branches, branches_before_quote)
+        elif quote and not quoted:
+            branches_before_quote = branches
         if header := FUNCTION_HEADER.match(line):
             function = header.group(1) or header.group(2)
             setup[function] = []

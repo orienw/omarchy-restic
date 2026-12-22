@@ -1030,6 +1030,35 @@ class ResticStatusTest(unittest.TestCase):
                 script.write_text("#!/bin/bash\n" + body + "\nrestic -r /known backup /home")
                 self.assertEqual(self.discover(str(script), unit)["repository"], "/known")
 
+    def test_text_passed_to_other_commands_does_not_change_later_settings(self):
+        script = self.root / "backup.sh"
+        unit = "RESTIC_REPOSITORY=/srv/unit RESTIC_PASSWORD_COMMAND=lookup"
+        export = "export RESTIC_REPOSITORY=/srv/new\n"
+        backup = "restic backup /home\n"
+        for body in (
+            "cat <<EOF\nif you see this, call for help\nEOF\n" + export + backup,
+            "cat <<-'EOF' >/tmp/help\n\twhile it runs\n\tEOF\n" + export + backup,
+            'text="$(cat <<EOF\nif you see this\nEOF\n)"\n' + export + backup,
+            export + 'cat > "$CONFIG" <<"EOF"\nRESTIC_REPOSITORY=/srv/text\nEOF\n' + backup,
+            "help() {\n  cat <<EOF\nrestic -r /srv/text backup /home\nEOF\n}\n" + export + "help\n" + backup,
+            "# cat <<EOF\n" + export + backup + "cat <<EOF\ndone\nEOF",
+            "bash <<'EOF'\n" + export + backup + "EOF",
+            "size=$((1 << 3))\n" + export + backup,
+            "df | awk '{\n  if ($5 > 90) {\n    print\n  }\n}'\n" + export + backup,
+            "python3 -c '\nfor line in open(\"log\"):\n  print(line)\n'\n" + export + backup,
+            'echo "\nDon\'t stop this\nif you can avoid it\n"\n' + export + backup,
+            "sh -c '\n" + export + backup + "'",
+        ):
+            with self.subTest(body=body):
+                script.write_text("#!/bin/bash\n" + body)
+                job = self.discover(str(script), unit)
+                self.assertEqual(job["discoveryError"], "")
+                self.assertEqual(job["repository"], "/srv/new")
+
+        # Quoted text does not close a branch that was open around it.
+        script.write_text("#!/bin/bash\nif check; then\n  awk '\n  if (x) y\n'\n  " + export + "fi\n" + backup)
+        self.assertIn("RESTIC_REPOSITORY", self.discover(str(script), unit)["discoveryError"])
+
     def test_shell_command_preserves_quoted_prefix_and_ignores_comments(self):
         for argv in (
             "/bin/sh -c # don't skip\nrestic backup /home",
