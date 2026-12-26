@@ -1777,10 +1777,21 @@ class ResticStatusTest(unittest.TestCase):
                         '{"url":"https://nas:8000","user":"me"}'):
             with self.subTest(message=message):
                 self.assertEqual(restic_status.sanitize(message), message)
-        text = "a://b:c/" * 20000
-        started = time.perf_counter()
-        restic_status.sanitize(text, len(text))
-        self.assertLess(time.perf_counter() - started, 1)
+
+    def test_redaction_does_not_rescan_the_whole_line_for_each_url(self):
+        def cost(count):
+            text = "a://b:c/" * count
+            started = time.process_time()
+            result = restic_status.sanitize(text, len(text))
+            elapsed = time.process_time() - started
+            self.assertEqual(result, text)
+            return elapsed
+
+        # Ten times the input costs about 10x with bounded lookahead, 100x
+        # if each apparent URL scans to the end looking for a missing @.
+        small = cost(2000)
+        self.assertLess(small, 1)
+        self.assertLess(cost(20000), 30 * small)
 
     def test_redaction_handles_unclosed_quoted_backslash_runs_in_linear_time(self):
         self.assertEqual(
@@ -1789,12 +1800,11 @@ class ResticStatusTest(unittest.TestCase):
         )
         hostile = 'AWS_SECRET_ACCESS_KEY="' + "\\" * 3000
 
-        started = time.perf_counter()
+        started = time.process_time()
         sanitized = restic_status.sanitize(hostile)
-        elapsed = time.perf_counter() - started
+        elapsed = time.process_time() - started
 
-        self.assertNotIn("\\", sanitized)
-        self.assertIn("[redacted]", sanitized)
+        self.assertEqual(sanitized, "AWS_SECRET_ACCESS_KEY=[redacted]")
         self.assertLess(elapsed, 1)
 
     def test_credential_keys_hide_the_whole_authentication_value(self):
@@ -1822,9 +1832,9 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(restic_status.sanitize('{"Authorization": "Bearer first second"}'),
                          '{"Authorization": [redacted]}')
         text = "a-" * 15000 + " rest:https://user:password@example.test"
-        started = time.perf_counter()
-        self.assertTrue(restic_status.sanitize(text, len(text)).endswith("https://[redacted]@example.test"))
-        self.assertLess(time.perf_counter() - started, 1)
+        started = time.process_time()
+        self.assertEqual(restic_status.sanitize(text, len(text)), "a-" * 15000 + " rest:https://[redacted]@example.test")
+        self.assertLess(time.process_time() - started, 1)
 
     def test_journal_redacts_whole_credentials_inside_escaped_json(self):
         for secret in ("first second third", 'first "second" third', "first,second;third", "first\\"):
