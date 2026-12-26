@@ -65,11 +65,11 @@ RESTIC_SOURCE_VARIABLES = {
 }
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 # Start only once per possible scheme, even in long error messages without a URL.
-# An unescaped password can contain "@", "/", "?" or "#", so after a colon that
-# no port follows, everything up to the last "@" is a credential.
+# After a possible user:password, consume the token once, even if no @ follows.
+# A quote can be in the password, but stop at the end of a JSON string value.
 URI_USERINFO = re.compile(
     r"""(?<![a-z0-9+.-])([a-z0-9+.-]+://)"""
-    r"""(?:[^/?#\s:@]*:(?!\d+(?:[/?#"'\s]|$))[^\s"]{1,1024}|[^/?#\s]+)@""",
+    r"""(?:[^/?#\s:"]*:[^\s"]*(?:"(?![,}\]])[^\s"]*)*|[^/?#\s"]+@)""",
     re.IGNORECASE,
 )
 # Restic then reports the part of the password before the "/" as a port.
@@ -526,13 +526,20 @@ def redact_assignments(value: str) -> str:
     return "".join(parts)
 
 
+def redact_userinfo(match: re.Match[str]) -> str:
+    # A password like 12/sec@ret looks like a port and a path. Prefer hiding
+    # an ambiguous path over exposing any of the password.
+    _, separator, host = match[0].rpartition("@")
+    return match[1] + "[redacted]@" + host if separator else match[0]
+
+
 def redact_bearer(match: re.Match[str]) -> str:
     return match.group("scheme") + " [redacted]"
 
 
 def sanitize(text: Any, limit: int = 360) -> str:
     value = " ".join(str(text or "").split())
-    value = URI_USERINFO.sub(r"\1[redacted]@", value)
+    value = URI_USERINFO.sub(redact_userinfo, value)
     value = URI_INVALID_PORT.sub(r"\1[redacted]\2[redacted]", value)
     value = redact_assignments(value)
     value = BEARER_TOKEN.sub(redact_bearer, value)
@@ -2235,6 +2242,9 @@ def load_cache(path: Path, expected_key: str) -> dict[str, Any] | None:
         return None
     if not isinstance(value, dict) or value.get("cacheKey") != expected_key:
         return None
+    # Older collectors could cache repository errors containing credentials.
+    if value.get("error"):
+        value["error"] = sanitize(value["error"])
     return value
 
 

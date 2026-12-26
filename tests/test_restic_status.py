@@ -1742,7 +1742,8 @@ class ResticStatusTest(unittest.TestCase):
         self.assertIn('"status":"fine"', restic_status.sanitize('{"password":"x","status":"fine"}'))
 
     def test_unescaped_url_passwords_are_redacted_whole(self):
-        for password in ("sec@ret", "sec/ret", "sec?ret", "sec#ret", "s@e/c@ret", "sec:ret", 'sec"ret'):
+        for password in ("sec@ret", "sec/ret", "sec?ret", "sec#ret", "s@e/c@ret", "sec:ret", 'sec"ret',
+                         "12/sec@ret", "8000?secret", "0#secret", '12/sec"ret', "12/" + "x" * 1024):
             with self.subTest(password=password):
                 self.assertEqual(
                     restic_status.sanitize(f"open rest:https://user:{password}@nas.example:8000/home failed"),
@@ -1756,10 +1757,32 @@ class ResticStatusTest(unittest.TestCase):
                     self.assertNotIn("sec", redacted)
                     self.assertNotIn("ret", redacted)
                     self.assertIn("invalid port", redacted)
-        for message in ("Get http://nas:8000/user@laptop: refused", "see https://example.com/a@b and c@d",
-                        '{"url":"https://nas:8000","user":"me"}'):
+        # A port followed by a path containing @ looks just like a malformed password.
+        self.assertEqual(restic_status.sanitize("Get http://nas:8000/user@laptop: refused"),
+                         "Get http://[redacted]@laptop: refused")
+        for message in ("Get http://nas:8000/user: refused", "see https://example.com/a@b and c@d",
+                        '{"url":"https://nas:8000","user":"me@example.org"}'):
             with self.subTest(message=message):
                 self.assertEqual(restic_status.sanitize(message), message)
+
+    def test_repository_errors_redact_port_like_passwords_in_new_and_cached_reports(self):
+        message = 'Get "https://user@example.org:12/secret@nas:8000/home": refused'
+        expected = 'Get "https://[redacted]@nas:8000/home": refused'
+        output = json.dumps({"message_type": "exit_error", "message": message})
+        job = self.failed_query("snapshots", subprocess.CompletedProcess([], 1, "", output))
+        self.assertEqual(job["statusText"], expected)
+        path = restic_status.cache_file(self.cache, self.config, "home")
+        cached = json.loads(path.read_text())
+        self.assertEqual(cached["error"], expected)
+
+        # An earlier version could have saved the original message before backing off.
+        cached["error"] = message
+        path.write_text(json.dumps(cached))
+        runner = FakeRunner()
+        report = self.collect(runner)
+        self.assertEqual(runner.repository_queries(), [])
+        self.assertEqual(report["jobs"][0]["statusText"], expected)
+        self.assertNotIn("secret", json.dumps(report))
 
     def test_redaction_does_not_rescan_the_whole_line_for_each_url(self):
         def cost(count):
@@ -1770,7 +1793,7 @@ class ResticStatusTest(unittest.TestCase):
             self.assertEqual(result, text)
             return elapsed
 
-        # Ten times the input costs about 10x with bounded lookahead, 100x
+        # Ten times the input costs about 10x with a single scan, 100x
         # if each apparent URL scans to the end looking for a missing @.
         small = cost(2000)
         self.assertLess(small, 1)
