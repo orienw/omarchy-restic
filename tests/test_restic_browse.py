@@ -72,6 +72,13 @@ print(json.dumps({"message_type": "summary", "files_restored": 1, "bytes_restore
 """
 
 
+def setUpModule():
+    unittest.enterModuleContext(patch.dict(os.environ))
+    for key in list(os.environ):
+        if key.startswith(("RESTIC_", "FAKE_RESTIC_")):
+            del os.environ[key]
+
+
 class ListRunner:
     def __init__(self, stdout: str, returncode: int = 0, stderr: str = ""):
         self.result = subprocess.CompletedProcess([], returncode, stdout, stderr)
@@ -98,8 +105,7 @@ def node(path: str, kind: str = "file", size: int | None = 1) -> str:
 
 class ResticBrowseTest(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.restic = self.root / "restic"
         self.restic.write_text(FAKE_RESTIC, encoding="utf-8")
         self.restic.chmod(0o755)
@@ -107,13 +113,7 @@ class ResticBrowseTest(unittest.TestCase):
         self.folder = self.root / "Restored" / "Home 2026-08-17 0330"
         self.folder.mkdir(parents=True)
         self.events: list[dict] = []
-        os.environ["FAKE_RESTIC_LOG"] = str(self.log)
-        os.environ.pop("FAKE_RESTIC_MODE", None)
-
-    def tearDown(self):
-        os.environ.pop("FAKE_RESTIC_LOG", None)
-        os.environ.pop("FAKE_RESTIC_MODE", None)
-        self.temporary.cleanup()
+        self.enterContext(patch.dict(os.environ, FAKE_RESTIC_LOG=str(self.log)))
 
     def restore(self, path: str) -> dict:
         restic_browse.restore([str(self.restic), "--json"], SNAPSHOT, path, self.folder, self.events.append)

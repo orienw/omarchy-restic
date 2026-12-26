@@ -23,6 +23,13 @@ import restic_status  # noqa: E402
 NOW = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
 
 
+def setUpModule():
+    unittest.enterModuleContext(patch.dict(os.environ))
+    for key in list(os.environ):
+        if key.startswith(("RESTIC_", "MISSING_RESTIC_TEST_")):
+            del os.environ[key]
+
+
 def epoch(value: datetime) -> float:
     return value.timestamp()
 
@@ -420,8 +427,7 @@ class DiscoveryRunner(FakeRunner):
 
 class ResticStatusTest(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repository = self.root / "repository"
         self.password = self.root / "password"
         self.repository.write_text("rest:http://backup.example/home\n", encoding="utf-8")
@@ -442,9 +448,6 @@ class ResticStatusTest(unittest.TestCase):
             }],
         }), encoding="utf-8")
         self.cache = self.root / "cache"
-
-    def tearDown(self):
-        self.temporary.cleanup()
 
     def collect(
         self,
@@ -481,7 +484,8 @@ class ResticStatusTest(unittest.TestCase):
 
     def test_successful_unchanged_run_is_healthy_even_with_old_snapshot(self):
         runner = FakeRunner()
-        report = self.collect(runner)
+        with patch.dict(os.environ, RESTIC_PASSWORD="session-password"):
+            report = self.collect(runner)
         job = report["jobs"][0]
 
         self.assertEqual(report["overallStatus"], "healthy")
@@ -1230,7 +1234,8 @@ class ResticStatusTest(unittest.TestCase):
             restic_status.restic_command(job, "/usr/bin/restic", self.root)[4:],
             ["--repository-file", str(self.repository), "--password-file", str(self.password)],
         )
-        env = restic_status.restic_environment(job)
+        with patch.dict(os.environ, RESTIC_REPOSITORY="/elsewhere", RESTIC_PASSWORD_COMMAND="false"):
+            env = restic_status.restic_environment(job)
         self.assertNotIn("RESTIC_REPOSITORY", env)
         self.assertNotIn("RESTIC_PASSWORD_COMMAND", env)
 
