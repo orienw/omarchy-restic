@@ -11,7 +11,7 @@ if [[ -n ${XDG_RUNTIME_DIR:-} && -n ${WAYLAND_DISPLAY:-} \
     && -S ${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY} ]]; then
   "$PROJECT_DIR/tests/test-ui"
 else
-  printf 'UI smoke tests skipped: no active Wayland session\n'
+  printf 'UI smoke tests skipped. Run tests/test-ui --headless with sway and wtype.\n'
 fi
 omarchy plugin validate "$PROJECT_DIR"
 

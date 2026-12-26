@@ -10,7 +10,42 @@ IMPORT_ROOT="$TEST_ROOT/imports"
 TEST_RUNTIME="$TEST_ROOT/runtime"
 SESSION_RUNTIME=${XDG_RUNTIME_DIR:-}
 SESSION_WAYLAND=${WAYLAND_DISPLAY:-}
-trap 'rm -rf -- "$TEST_ROOT"' EXIT
+compositor=
+keyboard=
+
+cleanup() {
+  if [[ -n $keyboard ]]; then kill "$keyboard" 2>/dev/null || true; fi
+  if [[ -n $compositor ]]; then kill "$compositor" 2>/dev/null || true; fi
+  wait
+  rm -rf -- "$TEST_ROOT"
+}
+trap cleanup EXIT
+
+if [[ ${1:-} == --headless ]]; then
+  command -v sway >/dev/null && command -v wtype >/dev/null || {
+    printf 'Headless UI tests require sway and wtype\n' >&2
+    exit 1
+  }
+  SESSION_RUNTIME="$TEST_ROOT/session"
+  SESSION_WAYLAND=
+  mkdir -m 700 "$SESSION_RUNTIME"
+  export XDG_RUNTIME_DIR="$SESSION_RUNTIME"
+  unset WAYLAND_DISPLAY WAYLAND_SOCKET HYPRLAND_INSTANCE_SIGNATURE
+  WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+    sway -c /dev/null >"$TEST_ROOT/sway.log" 2>&1 &
+  compositor=$!
+  for _ in {1..100}; do
+    for socket in "$SESSION_RUNTIME"/wayland-*; do
+      if [[ -S $socket ]]; then SESSION_WAYLAND=${socket##*/}; break 2; fi
+    done
+    kill -0 "$compositor" 2>/dev/null || break
+    sleep 0.05
+  done
+  [[ -S $SESSION_RUNTIME/$SESSION_WAYLAND ]] || { cat "$TEST_ROOT/sway.log" >&2; exit 1; }
+  # Give the seat a keyboard. QtTest sends all the input.
+  WAYLAND_DISPLAY="$SESSION_WAYLAND" wtype -s 60000 &
+  keyboard=$!
+fi
 
 [[ -n $SESSION_WAYLAND && -n $SESSION_RUNTIME ]] || {
   printf 'UI smoke test requires an active Wayland session\n' >&2

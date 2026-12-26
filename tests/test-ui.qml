@@ -197,17 +197,13 @@ ShellRoot {
     function moduleWidgets(moduleName) { return [] }
   }
 
-  FloatingWindow {
-    id: testWindow
+  // A focusable top-level window takes the keyboard back from the panel
+  // when its initial exclusive grab ends on Sway.
+  PanelWindow {
     visible: true
     color: "transparent"
     implicitWidth: 60
     implicitHeight: 30
-
-    Item {
-      id: anchor
-      anchors.fill: parent
-    }
 
     Loader {
       id: widgetLoader
@@ -217,28 +213,20 @@ ShellRoot {
     }
   }
 
-  Loader {
-    id: panelLoader
-    source: "file://" + Quickshell.env("RESTIC_PLUGIN_DIR") + "/Panel.qml"
-    onLoaded: {
-      item.bar = fakeBar
-      item.anchorItem = anchor
-    }
-  }
-
   Timer {
     interval: 100
     running: true
     repeat: true
     onTriggered: {
-      if (panelLoader.status === Loader.Error || widgetLoader.status === Loader.Error) {
+      if (widgetLoader.status === Loader.Error) {
         root.fail("a UI entry point failed to load")
         return
       }
-      if (panelLoader.status !== Loader.Ready || widgetLoader.status !== Loader.Ready) return
+      if (widgetLoader.status !== Loader.Ready) return
 
-      var panel = panelLoader.item
       var widget = widgetLoader.item
+      var panel = root.findByName(widget, "resticPanel")
+      if (!panel) return
       if (root.stage === 0) {
         if (panel.jobs.length !== 2 || widget.resticService !== fakeService || widget.status !== "attention") {
           root.fail("UI did not resolve the service state")
@@ -353,8 +341,7 @@ ShellRoot {
           root.fail("the backup key did not start the selected job")
           return
         }
-        var selectedPanel = root.findByName(widget, "resticPanel")
-        var selectedCard = selectedPanel.jobCard("home")
+        var selectedCard = panel.jobCard("home")
         var expanded = selectedCard.detailsExpanded
         events.keyClickChar("d", Qt.NoModifier, -1)
         if (selectedCard.detailsExpanded === expanded) {
@@ -383,10 +370,9 @@ ShellRoot {
         return
       }
 
-      var livePanel = root.findByName(widget, "resticPanel")
-      var browser = livePanel ? livePanel.snapshotBrowser : null
+      var browser = panel.snapshotBrowser
       if (root.stage === 46) {
-        if (!livePanel || !livePanel.browsingJob || livePanel.browsingJob.id !== "home") {
+        if (!panel.browsingJob || panel.browsingJob.id !== "home") {
           root.fail("Enter on the selected job did not open its snapshots")
           return
         }
@@ -537,6 +523,7 @@ ShellRoot {
       }
 
       if (root.stage === 49) {
+        if (browser.loading) return
         if (browser.path !== "/home/test" || browser.selectedEntry === null
             || browser.selectedEntry.name !== "Documents") {
           root.fail("going up did not return to the parent with the folder selected")
@@ -564,7 +551,7 @@ ShellRoot {
           return
         }
         events.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
-        if (livePanel.browsingJob || !widget.opened) {
+        if (panel.browsingJob || !widget.opened) {
           root.fail("Escape in the browser did not return to the job list")
           return
         }
@@ -577,7 +564,7 @@ ShellRoot {
       }
 
       if (root.stage === 50) {
-        var retryButton = root.findByName(livePanel.jobCard("dropbox"), "backupButton-dropbox")
+        var retryButton = root.findByName(panel.jobCard("dropbox"), "backupButton-dropbox")
         if (!retryButton || retryButton.text !== "Backing up..." || !retryButton.iconSpinning) {
           root.fail("a retry of a failed job was not shown as running")
           return
