@@ -206,3 +206,23 @@ Removal only removes the Omarchy shell integration. It does not stop or change b
 ## Not included
 
 Repository creation, prune, unlock, and retention editing are out of scope. Use restic directly.
+
+## Development
+
+Run checks from the repo root without building or installing the plugin. Use the test fixtures for experiments. Even with an empty jobs file, `scripts/restic_status.py` discovers systemd jobs and can query real repositories.
+
+| Change | Focused check |
+| --- | --- |
+| Discovery, schedules, status and redaction | `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_restic_status` |
+| Snapshot browsing and restore | `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_restic_browse` |
+| QML and Model.js | `tests/lint-qml && tests/test-qml` |
+| Panel and keyboard interaction | `tests/test-ui` on Wayland or `tests/test-ui --headless` |
+| Manifest | `omarchy plugin validate .` |
+
+While editing, narrow a Python check with a name filter such as `-k discovery`. Check that it selected the intended tests. Before each commit, run the affected checks. The browser imports `restic_status`, so check both modules for shared changes.
+
+For a full check, confirm `restic version` works and `/tmp` is writable. Without restic, Python skips the real restore tests. Keep these tests together so they share one repository initialization. The QML scripts create temporary directories under `/tmp`.
+
+Run `tests/test` once on the finished changes. In Bash, use `set -o pipefail` before filtering output so `tail` or `grep` cannot mask a failure. Reuse a passing result for the same tree and environment.
+
+If `tests/test` skips the UI smoke test, run `tests/test-ui --headless` separately. This requires Sway, wtype and permission to open a private Wayland socket.
