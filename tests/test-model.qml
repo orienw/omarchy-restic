@@ -24,6 +24,13 @@ ShellRoot {
         root.fail("report parsing failed")
         return
       }
+      for (const invalid of ["", "null", '{"schemaVersion":2,"jobs":[]}', '{"schemaVersion":1,"jobs":{}}']) {
+        const result = Model.parseReport(invalid)
+        if (result.ok || !result.error) {
+          root.fail("accepted an unsupported report: " + invalid)
+          return
+        }
+      }
       if (Model.formatBytes(1073741824) !== "1.00 GiB") {
         root.fail("byte formatting failed: " + Model.formatBytes(1073741824))
         return
@@ -34,37 +41,34 @@ ShellRoot {
         root.fail("snapshot entry sizes failed: " + sizes.join("|"))
         return
       }
-      var largeCounts = [1000000, 1234567, 9876543210]
-      for (var c = 0; c < largeCounts.length; c++) {
-        var largeJob = { repository: {
-          snapshotCount: largeCounts[c],
-          latestSnapshot: { summary: { totalFilesProcessed: largeCounts[c] } }
+      const largeCounts = [1000000, 1234567, 9876543210]
+      for (let c = 0; c < largeCounts.length; c++) {
+        const files = largeCounts[c]
+        const snapshots = largeCounts[(c + 1) % largeCounts.length]
+        const largeJob = { repository: {
+          snapshotCount: snapshots,
+          latestSnapshot: { summary: { totalFilesProcessed: files } }
         } }
-        var counts = [Model.count(largeCounts[c], "file", "files"),
-          Model.snapshotSummary(largeJob), Model.snapshotCount(largeJob)]
-        for (var n = 0; n < counts.length; n++) {
-          if (/[eE][+-]/.test(counts[n])) {
-            root.fail("large counts must not use scientific notation: " + counts[n])
+        for (const [label, amount, unit] of [
+          [Model.snapshotSummary(largeJob), files, " files"],
+          [Model.snapshotCount(largeJob), snapshots, " snapshots"]
+        ]) {
+          if (!label.endsWith(unit) || /[eE][+-]/.test(label)
+              || Number.fromLocaleString(Qt.locale(), label.slice(0, -unit.length)) !== amount) {
+            root.fail("expected " + amount + unit + " in decimal notation, got " + label)
             return
           }
         }
       }
       var nowMs = Date.parse("2026-08-17T12:00:00Z")
-      if (Model.relativeTime("2026-08-17T11:00:00Z", nowMs) !== "1 hour ago") {
-        root.fail("relative time formatting failed")
-        return
-      }
-      if (Model.relativeTime(new Date(nowMs - 115000).toISOString(), nowMs) !== "2 minutes ago") {
-        root.fail("115s relative time should round to 2 minutes")
-        return
-      }
-      if (Model.relativeTime(new Date(nowMs - 5400000).toISOString(), nowMs) !== "2 hours ago") {
-        root.fail("5400s relative time should round to 2 hours")
-        return
-      }
-      if (Model.relativeTime(new Date(nowMs - 138240000).toISOString(), nowMs) !== "2 days ago") {
-        root.fail("138240s relative time should round to 2 days")
-        return
+      for (const [seconds, expected] of [
+        [115, "2 minutes ago"], [3600, "1 hour ago"], [5400, "2 hours ago"], [138240, "2 days ago"]
+      ]) {
+        const actual = Model.relativeTime(new Date(nowMs - seconds * 1000).toISOString(), nowMs)
+        if (actual !== expected) {
+          root.fail(seconds + "s should round to " + expected + ", got " + actual)
+          return
+        }
       }
       if (Model.formatDuration(3599) !== "1h 0m") {
         root.fail("3599s should format as 1h 0m: " + Model.formatDuration(3599))
@@ -83,53 +87,21 @@ ShellRoot {
         root.fail("partial repository status was not described as informational")
         return
       }
-      if (Model.detailsDefaultOpen(null) !== false) {
-        root.fail("missing jobs should stay collapsed")
-        return
-      }
-      if (Model.detailsDefaultOpen({ status: "healthy" }) !== false) {
-        root.fail("healthy jobs should stay collapsed")
-        return
-      }
-      if (Model.detailsDefaultOpen({ status: "running" }) !== false) {
-        root.fail("running jobs should stay collapsed")
-        return
-      }
-      if (Model.detailsDefaultOpen({ status: "unknown" }) !== false) {
-        root.fail("unknown jobs should stay collapsed")
-        return
-      }
-      if (Model.detailsDefaultOpen({ status: "attention" }) !== true) {
-        root.fail("attention jobs should start expanded")
-        return
-      }
-      if (Model.detailsDefaultOpen({
-        status: "healthy",
-        repository: { status: "partial" }
-      }) !== false) {
-        root.fail("missing stats should not force details open")
-        return
-      }
-      if (Model.detailsDefaultOpen({
-        status: "healthy",
-        repository: { status: "stale" }
-      }) !== true) {
-        root.fail("stale repositories should start expanded")
-        return
-      }
-      if (Model.detailsDefaultOpen({
-        status: "healthy",
-        repository: { status: "unavailable" }
-      }) !== true) {
-        root.fail("unavailable repositories should start expanded")
-        return
-      }
-      if (Model.detailsDefaultOpen({
-        status: "healthy",
-        integrity: { status: "attention" }
-      }) !== true) {
-        root.fail("integrity failures should start expanded")
-        return
+      for (const [job, expanded] of [
+        [null, false],
+        [{ status: "healthy" }, false],
+        [{ status: "running" }, false],
+        [{ status: "unknown" }, false],
+        [{ status: "attention" }, true],
+        [{ status: "healthy", repository: { status: "partial" } }, false],
+        [{ status: "healthy", repository: { status: "stale" } }, true],
+        [{ status: "healthy", repository: { status: "unavailable" } }, true],
+        [{ status: "healthy", integrity: { status: "attention" } }, true]
+      ]) {
+        if (Model.detailsDefaultOpen(job) !== expanded) {
+          root.fail("wrong initial details state for " + JSON.stringify(job))
+          return
+        }
       }
       if (Model.integrityState({integrity: {
         status: "unknown", statusText: "Integrity-check service status is unavailable",
@@ -167,7 +139,11 @@ ShellRoot {
         var wording = reportWording[w]
         var meta = Model.reportMeta({
           generatedAt: "2026-08-17T12:00:00Z", overallStatus: wording[0],
-          summary: { jobs: wording[1], attention: wording[1], running: wording[1] }
+          summary: {
+            jobs: wording[0] === "healthy" ? wording[1] : 3,
+            attention: wording[0] === "attention" ? wording[1] : 0,
+            running: wording[0] === "running" ? wording[1] : 0
+          }
         }, false)
         if (meta !== wording[2]) {
           root.fail("report wording did not agree with the job count: " + meta)
@@ -409,14 +385,13 @@ ShellRoot {
         root.fail("an unparseable snapshot time was not labeled")
         return
       }
-      var searchSnapshot = {time: "2026-08-16T03:30:00Z", id: "b".repeat(64)}
-      var localDate = Qt.formatDateTime(new Date(searchSnapshot.time), "yyyy-MM-dd")
-      if (localDate !== "2026-08-15") {
-        root.fail("the snapshot search fixture requires the Los Angeles timezone")
+      var searchSnapshot = {time: "2026-08-16T03:30:00Z", id: "b".repeat(64), hostname: "forge", shortId: "bbbbbbbb"}
+      if (Model.snapshotLabel(searchSnapshot) !== "Aug 15, 2026 20:30 · forge · bbbbbbbb") {
+        root.fail("snapshot label lost its local time, hostname or ID")
         return
       }
       var searchText = Model.snapshotSearchText(searchSnapshot)
-      if (searchText.indexOf(localDate) === -1 || searchText.indexOf(searchSnapshot.id) === -1) {
+      if (searchText.indexOf("2026-08-15") === -1 || searchText.indexOf(searchSnapshot.id) === -1) {
         root.fail("snapshot search did not include the displayed local date and full ID")
         return
       }

@@ -124,7 +124,8 @@ ShellRoot {
       }
       service.handleRestoreLine(JSON.stringify({type: "done", path: "/tmp/r/notes.md", folder: "/tmp/r"}))
       service.handleRestoreLine(JSON.stringify({type: "error", error: "late"}))
-      if (service.restoreState !== "done" || service.restoreFolder !== "/tmp/r" || service.restoreError !== "") {
+      if (service.restoreState !== "done" || service.restoreFolder !== "/tmp/r"
+          || service.restorePath !== "/tmp/r/notes.md" || service.restoreError !== "") {
         root.fail("restore completion was not kept: " + service.restoreState)
         return
       }
@@ -163,17 +164,6 @@ ShellRoot {
         return
       }
 
-      service.applyReport(JSON.stringify({
-        schemaVersion: 1, generatedAt: new Date().toISOString(), overallStatus: "healthy",
-        summary: {jobs: 2, healthy: 1, running: 1, attention: 0, unknown: 0},
-        config: {status: "ready", error: ""},
-        jobs: [
-          {id: "home", name: "Home", status: "healthy",
-           service: {unit: "omarchy-restic-test-missing.service", active: false}},
-          {id: "busy", name: "Busy", status: "running",
-           service: {unit: "omarchy-restic-test-busy.service", active: true}}
-        ]
-      }))
       service.applyReport(JSON.stringify({
         schemaVersion: 1, generatedAt: new Date().toISOString(), overallStatus: "attention",
         summary: {jobs: 1, healthy: 0, running: 0, attention: 1, unknown: 0},
