@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import filecmp
 import json
 import os
 import select
@@ -150,15 +151,6 @@ class ResticBrowseTest(unittest.TestCase):
         self.assertEqual(event["type"], "done")
         self.assertEqual(event["path"], str(self.folder / "x*y [1]?.txt"))
         self.assertIn({"type": "progress", "percent": 0.5}, self.events)
-
-    def test_directory_restore_includes_the_folder_from_its_parent(self):
-        event = self.restore("/home/test/Documents")
-
-        args = self.restic_args()
-        self.assertIn(f"{SNAPSHOT}:/home/test", args)
-        self.assertEqual(args[args.index("--include") + 1], "/Documents")
-        self.assertEqual(args[args.index("--target") + 1], str(self.folder))
-        self.assertEqual(event["path"], str(self.folder / "Documents"))
 
     def test_failed_restore_reports_the_error_and_removes_the_empty_folder(self):
         os.environ["FAKE_RESTIC_MODE"] = "password"
@@ -443,107 +435,78 @@ class ResticBrowseTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("restic"), "restic is not installed")
 class ResticRoundTripTest(unittest.TestCase):
-    def test_a_single_file_snapshot_lists_as_a_file(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "config.toml").write_text("setting = 1")
-            (root / "repository").write_text(str(root / "repo"))
-            (root / "password").write_text("secret")
-            config = root / "jobs.json"
-            config.write_text(json.dumps({"schemaVersion": 1, "jobs": [{
-                "id": "one", "name": "One", "service": "one.service", "timer": "one.timer",
-                "repositoryFile": str(root / "repository"), "passwordFile": str(root / "password"),
-            }]}))
-            restic = ["restic", "-q", "--repository-file", str(root / "repository"),
-                      "--password-file", str(root / "password"), "--cache-dir", str(root / "restic-cache")]
-            subprocess.run(restic + ["init"], check=True, capture_output=True)
-            subprocess.run(restic + ["backup", str(root / "config.toml")], check=True, capture_output=True)
+    @classmethod
+    def setUpClass(cls):
+        # Initialize once, then give each test its own snapshots, locks and cache.
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.seed = root / "repo"
+        cls.password = root / "password"
+        cls.password.write_text("secret")
+        subprocess.run(
+            ["restic", "-q", "--repo", cls.seed, "--password-file", cls.password,
+             "--cache-dir", root / "cache", "init"], check=True, capture_output=True, timeout=60,
+        )
 
-            def browse(*args: str) -> dict:
-                output = subprocess.run(
-                    [sys.executable, str(PROJECT_DIR / "scripts" / "restic_browse.py"), *args,
-                     "--config", str(config), "--cache-dir", str(root / "cache"), "--job", "one"],
-                    capture_output=True, text=True, timeout=60, check=True,
-                )
-                return json.loads(output.stdout.splitlines()[-1])
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = shutil.copytree(self.seed, self.root / "repo")
+        self.target = self.root / "Restored"
+        self.config = self.root / "jobs.json"
+        repository = self.root / "repository"
+        repository.write_text(str(self.repo))
+        self.job = {
+            "id": "home", "name": "Home", "service": "home.service", "timer": "home.timer",
+            "repositoryFile": str(repository), "passwordFile": str(self.password),
+        }
+        self.restic = ["restic", "--repo", self.repo, "--password-file", self.password,
+                       "--cache-dir", self.root / "restic-cache"]
 
-            snapshot = browse("snapshots")["snapshots"][0]
-            self.assertEqual(snapshot["paths"], [str(root / "config.toml")])
-            listing = browse("ls", "--snapshot", snapshot["id"], "--path", str(root / "config.toml"))
-            self.assertEqual(listing["kind"], "file")
-            self.assertFalse(listing["exists"])
+    def backup(self, source: Path) -> str:
+        self.config.write_text(json.dumps({"schemaVersion": 1, "jobs": [self.job]}))
+        result = subprocess.run(self.restic + ["backup", "--json", source],
+                                check=True, capture_output=True, timeout=60)
+        return json.loads(result.stdout.splitlines()[-1])["snapshot_id"]
 
-    def test_repository_location_and_password_command_browse_and_restore(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "notes.md").write_text("keep me")
-            (root / "password").write_text("secret")
-            config = root / "jobs.json"
-            config.write_text(json.dumps({"schemaVersion": 1, "jobs": [{
-                "id": "one", "name": "One", "service": "one.service", "timer": "one.timer",
-                "repository": str(root / "repo"),
-                "passwordCommand": f"cat {root / 'password'}",
-            }]}))
-            restic = ["restic", "-q", "--repo", str(root / "repo"),
-                      "--password-file", str(root / "password"), "--cache-dir", str(root / "restic-cache")]
-            subprocess.run(restic + ["init"], check=True, capture_output=True)
-            subprocess.run(restic + ["backup", str(root / "notes.md")], check=True, capture_output=True)
+    def command(self, *args):
+        return [sys.executable, PROJECT_DIR / "scripts" / "restic_browse.py", *args,
+                "--config", self.config, "--cache-dir", self.root / "cache", "--job", "home"]
 
-            def browse(*args: str) -> dict:
-                output = subprocess.run(
-                    [sys.executable, str(PROJECT_DIR / "scripts" / "restic_browse.py"), *args,
-                     "--config", str(config), "--cache-dir", str(root / "cache"), "--job", "one"],
-                    capture_output=True, text=True, timeout=60, check=True,
-                )
-                return json.loads(output.stdout.splitlines()[-1])
+    def browse(self, *args) -> dict:
+        result = subprocess.run(self.command(*args), capture_output=True, check=True, timeout=60)
+        return json.loads(result.stdout.splitlines()[-1])
 
-            snapshot = browse("snapshots")["snapshots"][0]
-            listing = browse("ls", "--snapshot", snapshot["id"], "--path", str(root / "notes.md"))
-            self.assertEqual(listing["kind"], "file")
-            result = browse(
-                "restore", "--snapshot", snapshot["id"], "--snapshot-time", snapshot["time"],
-                "--path", str(root / "notes.md"),
-                "--target-root", str(root / "Restored"),
-            )
-            self.assertEqual(result["type"], "done", result)
-            self.assertEqual(Path(result["path"]).read_text(), "keep me")
+    def test_single_file_snapshot_with_repository_location_and_password_command(self):
+        source = self.root / "notes.md"
+        source.write_text("keep me")
+        del self.job["repositoryFile"], self.job["passwordFile"]
+        self.job.update(repository=str(self.repo), passwordCommand=f"cat {self.password}")
+        self.backup(source)
+
+        [snapshot] = self.browse("snapshots")["snapshots"]
+        self.assertEqual(snapshot["paths"], [str(source)])
+        listing = self.browse("ls", "--snapshot", snapshot["id"], "--path", source)
+        self.assertEqual(listing["kind"], "file")
+        self.assertFalse(listing["exists"])
+        result = self.browse("restore", "--snapshot", snapshot["id"], "--snapshot-time", snapshot["time"],
+                             "--path", source, "--target-root", self.target)
+        self.assertEqual(result["type"], "done", result)
+        self.assertEqual(Path(result["path"]).read_text(), "keep me")
 
     def test_names_restic_cannot_show_exactly_are_never_restored(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source = root / "source"
-            source.mkdir()
-            with open(os.fsencode(source) + b"/name-\xff", "wb") as raw:
-                raw.write(b"raw bytes")
-            (source / "name-\ufffd").write_text("unicode")
-            (root / "repository").write_text(str(root / "repo"))
-            (root / "password").write_text("secret")
-            config = root / "jobs.json"
-            config.write_text(json.dumps({"schemaVersion": 1, "jobs": [{
-                "id": "odd", "name": "Odd", "service": "odd.service", "timer": "odd.timer",
-                "repositoryFile": str(root / "repository"), "passwordFile": str(root / "password"),
-            }]}))
-            restic = ["restic", "-q", "--repository-file", str(root / "repository"),
-                      "--password-file", str(root / "password"), "--cache-dir", str(root / "restic-cache")]
-            subprocess.run(restic + ["init"], check=True, capture_output=True)
-            subprocess.run(restic + ["backup", str(source)], check=True, capture_output=True)
+        source = self.root / "source"
+        source.mkdir()
+        with open(os.fsencode(source) + b"/name-\xff", "wb") as raw:
+            raw.write(b"raw bytes")
+        (source / "name-\ufffd").write_text("unicode")
+        snapshot = self.backup(source)
 
-            def browse(*args: str) -> dict:
-                output = subprocess.run(
-                    [sys.executable, str(PROJECT_DIR / "scripts" / "restic_browse.py"), *args,
-                     "--config", str(config), "--cache-dir", str(root / "cache"), "--job", "odd"],
-                    capture_output=True, text=True, timeout=60, check=True,
-                )
-                return json.loads(output.stdout.splitlines()[-1])
-
-            snapshot = browse("snapshots")["snapshots"][0]["id"]
-            names = [entry["name"] for entry in browse("ls", "--snapshot", snapshot, "--path", str(source))["entries"]]
-            self.assertEqual(names.count("name-\ufffd"), 2)
-
-            restored = browse("restore", "--snapshot", snapshot, "--path", str(source / "name-\ufffd"),
-                              "--target-root", str(root / "Restored"))
-            self.assertEqual(restored["type"], "error")
-            self.assertFalse((root / "Restored").exists() and any((root / "Restored").iterdir()))
+        listing = self.browse("ls", "--snapshot", snapshot, "--path", source)
+        self.assertEqual([entry["name"] for entry in listing["entries"]], ["name-\ufffd", "name-\ufffd"])
+        result = self.browse("restore", "--snapshot", snapshot, "--path", source / "name-\ufffd",
+                             "--target-root", self.target)
+        self.assertEqual(result["type"], "error")
+        self.assertIn("cannot show this name exactly", result["error"])
+        self.assertFalse(self.target.exists() and any(self.target.iterdir()))
 
     def test_killed_restore_releases_the_repository_lock(self):
         self.kill_restore_and_expect_no_lock(exec_restic=True, size=8 * 1024 * 1024)
@@ -552,107 +515,73 @@ class ResticRoundTripTest(unittest.TestCase):
         self.kill_restore_and_expect_no_lock(exec_restic=False, size=1024 * 1024)
 
     def kill_restore_and_expect_no_lock(self, *, exec_restic: bool, size: int) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "source").mkdir()
-            (root / "source" / "big.bin").write_bytes(os.urandom(size))
-            (root / "repository").write_text(str(root / "repo"))
-            (root / "password").write_text("secret")
-            slow = root / "slow-restic"
-            launch = "exec restic" if exec_restic else "restic"
-            slow.write_text(f'#!/bin/sh\n{launch} --limit-download 256 "$@"\n')
-            slow.chmod(0o755)
-            config = root / "jobs.json"
-            config.write_text(json.dumps({"schemaVersion": 1, "jobs": [{
-                "id": "big", "name": "Big", "service": "big.service", "timer": "big.timer",
-                "repositoryFile": str(root / "repository"), "passwordFile": str(root / "password"),
-                "restic": str(slow),
-            }]}))
-            restic = ["restic", "-q", "--repository-file", str(root / "repository"),
-                      "--password-file", str(root / "password"), "--cache-dir", str(root / "restic-cache")]
-            subprocess.run(restic + ["init"], check=True, capture_output=True)
-            subprocess.run(restic + ["backup", str(root / "source")], check=True, capture_output=True)
-            snapshot = json.loads(subprocess.run(
-                restic + ["snapshots", "--json"], check=True, capture_output=True, text=True,
-            ).stdout)[0]["id"]
+        source = self.root / "source" / "big.bin"
+        source.parent.mkdir()
+        source.write_bytes(os.urandom(size))
+        slow = self.root / "slow-restic"
+        launch = "exec restic" if exec_restic else "restic"
+        slow.write_text(f'#!/bin/sh\n{launch} --limit-download 256 "$@"\nexit $?\n')
+        slow.chmod(0o755)
+        self.job["restic"] = str(slow)
+        snapshot = self.backup(source.parent)
 
-            def locks() -> list[str]:
-                return subprocess.run(
-                    restic + ["list", "locks", "--no-lock"], check=True, capture_output=True, text=True,
-                ).stdout.split()
+        def locks():
+            return subprocess.run(self.restic + ["-q", "list", "locks", "--no-lock"],
+                                  check=True, capture_output=True, timeout=10).stdout.split()
 
-            helper = subprocess.Popen(
-                [sys.executable, str(PROJECT_DIR / "scripts" / "restic_browse.py"), "restore",
-                 "--config", str(config), "--cache-dir", str(root / "cache"), "--job", "big",
-                 "--snapshot", snapshot, "--path", str(root / "source" / "big.bin"),
-                 "--target-root", str(root / "Restored")],
-                stdout=subprocess.DEVNULL,
-            )
-            try:
-                deadline = time.monotonic() + 15
-                while not locks() and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                self.assertTrue(locks(), "restore never took a repository lock")
-            finally:
-                helper.kill()
-                helper.wait(timeout=10)
+        helper = subprocess.Popen(self.command("restore", "--snapshot", snapshot, "--path", source,
+                                              "--target-root", self.target), stdout=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 15
+            while not locks():
+                self.assertIsNone(helper.poll(), "helper exited before taking a repository lock")
+                self.assertLess(time.monotonic(), deadline, "restore never took a repository lock")
+                time.sleep(0.1)
+        finally:
+            helper.kill()
+            helper.wait(timeout=10)
+        self.assertEqual(helper.returncode, -signal.SIGKILL)
 
-            deadline = time.monotonic() + 30
-            while locks() and time.monotonic() < deadline:
-                time.sleep(0.2)
-            self.assertEqual(locks(), [])
+        deadline = time.monotonic() + 30
+        while locks():
+            self.assertLess(time.monotonic(), deadline, "restore left a repository lock behind")
+            time.sleep(0.2)
+        finished = any(filecmp.cmp(path, source, shallow=False) for path in self.target.glob("*/big.bin"))
+        self.assertEqual(finished, not exec_restic, "only a non-exec wrapper should finish the restore")
 
     def test_browse_and_restore_files_with_pattern_characters(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source = root / "source"
-            (source / "Docs" / "sub").mkdir(parents=True)
-            for name in ("x*y.txt", "xay.txt", "[br].txt", "q?.txt", "next\u0085line.txt", "para\u2029.txt"):
-                (source / "Docs" / name).write_text(name)
-            (source / "Docs" / "sub" / "b.txt").write_text("nested")
-            (source / "Docs" / "sub").chmod(0o755)
-            os.utime(source / "Docs" / "sub", (1577934245, 1577934245))
-            (root / "repository").write_text(str(root / "repo"))
-            (root / "password").write_text("secret")
-            config = root / "jobs.json"
-            config.write_text(json.dumps({"schemaVersion": 1, "jobs": [{
-                "id": "docs", "name": "Docs", "service": "docs.service", "timer": "docs.timer",
-                "repositoryFile": str(root / "repository"), "passwordFile": str(root / "password"),
-            }]}))
-            restic = ["restic", "-q", "--repository-file", str(root / "repository"),
-                      "--password-file", str(root / "password"), "--cache-dir", str(root / "restic-cache")]
-            subprocess.run(restic + ["init"], check=True, capture_output=True)
-            subprocess.run(restic + ["backup", str(source)], check=True, capture_output=True)
+        docs = self.root / "source" / "Docs"
+        (docs / "sub").mkdir(parents=True)
+        for name in ("x*y.txt", "xay.txt", "[br].txt", "q?.txt", "next\u0085line.txt", "para\u2029.txt"):
+            (docs / name).write_text(name)
+        (docs / "sub" / "b.txt").write_text("nested")
+        (docs / "sub").chmod(0o755)
+        os.utime(docs / "sub", (1577934245, 1577934245))
+        self.backup(docs.parent)
 
-            def browse(*args: str) -> dict:
-                output = subprocess.run(
-                    [sys.executable, str(PROJECT_DIR / "scripts" / "restic_browse.py"), *args,
-                     "--config", str(config), "--cache-dir", str(root / "cache"), "--job", "docs"],
-                    capture_output=True, text=True, timeout=60, check=True,
-                )
-                return json.loads(output.stdout.splitlines()[-1])
+        [snapshot] = self.browse("snapshots")["snapshots"]
+        listing = self.browse("ls", "--snapshot", snapshot["id"], "--path", docs)
+        self.assertEqual(
+            [entry["name"] for entry in listing["entries"]],
+            ["sub", "[br].txt", "next\u0085line.txt", "para\u2029.txt", "q?.txt", "x*y.txt", "xay.txt"],
+        )
 
-            snapshot = browse("snapshots")["snapshots"][0]
-            docs = str(source / "Docs")
-            listing = browse("ls", "--snapshot", snapshot["id"], "--path", docs)
-            self.assertEqual(
-                [entry["name"] for entry in listing["entries"]],
-                ["sub", "[br].txt", "next\u0085line.txt", "para\u2029.txt", "q?.txt", "x*y.txt", "xay.txt"],
-            )
+        restored = self.browse("restore", "--snapshot", snapshot["id"], "--snapshot-time", snapshot["time"],
+                               "--path", docs / "x*y.txt", "--target-root", self.target)
+        self.assertEqual(restored["type"], "done", restored)
+        self.assertEqual(list(Path(restored["folder"]).iterdir()), [Path(restored["path"])])
+        self.assertEqual(Path(restored["path"]).name, "x*y.txt")
+        self.assertEqual(Path(restored["path"]).read_text(), "x*y.txt")
 
-            target = root / "Restored"
-            restored = browse("restore", "--snapshot", snapshot["id"], "--snapshot-time", snapshot["time"],
-                              "--path", docs + "/x*y.txt", "--target-root", str(target))
-            self.assertEqual(restored["type"], "done")
-            self.assertEqual(sorted(path.name for path in Path(restored["folder"]).iterdir()), ["x*y.txt"])
-
-            folder = browse("restore", "--snapshot", snapshot["id"], "--path", docs + "/sub",
-                            "--target-root", str(target))
-            self.assertEqual(sorted(path.name for path in Path(folder["folder"]).iterdir()), ["sub"])
-            self.assertEqual(Path(folder["path"], "b.txt").read_text(), "nested")
-            self.assertEqual(Path(folder["path"]).stat().st_mode & 0o777, 0o755)
-            self.assertEqual(Path(folder["path"]).stat().st_mtime, 1577934245)
-            self.assertNotEqual(folder["folder"], restored["folder"])
+        folder = self.browse("restore", "--snapshot", snapshot["id"], "--path", docs / "sub",
+                             "--target-root", self.target)
+        self.assertEqual(folder["type"], "done", folder)
+        self.assertEqual(list(Path(folder["folder"]).iterdir()), [Path(folder["folder"]) / "sub"])
+        self.assertEqual(Path(folder["path"]), Path(folder["folder"]) / "sub")
+        self.assertEqual(Path(folder["path"], "b.txt").read_text(), "nested")
+        self.assertEqual(Path(folder["path"]).stat().st_mode & 0o777, 0o755)
+        self.assertEqual(Path(folder["path"]).stat().st_mtime, 1577934245)
+        self.assertNotEqual(folder["folder"], restored["folder"])
 
 
 if __name__ == "__main__":
