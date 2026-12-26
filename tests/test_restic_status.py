@@ -101,6 +101,13 @@ class FakeRunner:
         self.calendar = calendar
         self.calls: list[tuple[list[str], dict[str, str] | None]] = []
 
+    def repository_queries(self, tag=None):
+        return [
+            query for command, _ in self.calls
+            if tag is None or f"--tag={tag}" in command
+            for query in ("snapshots", "stats") if query in command
+        ]
+
     def run(self, command: list[str], *, timeout: int, env: dict[str, str] | None = None):
         self.calls.append((command, env))
         if command[0] == "systemd-analyze":
@@ -705,6 +712,7 @@ class ResticStatusTest(unittest.TestCase):
                     report = self.collect(runner, config_path=config)
                     self.assertEqual(report["config"]["status"], "degraded")
                     self.assertEqual(report["overallStatus"], "unknown")
+                    self.assertEqual(report["config"]["source"], "systemd")
                     self.assertIn("Could not list user timers", report["config"]["error"])
                     self.assertEqual([job["id"] for job in report["jobs"]], ["restic-documents"])
                     self.assertEqual(report["jobs"][0]["source"], "systemd-cache")
@@ -766,9 +774,7 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(first["jobs"][0]["id"], "restic-documents")
         self.assertEqual(second["jobs"][0]["id"], "restic-documents")
         self.assertEqual(second["jobs"][0]["name"], "Personal files")
-        self.assertFalse(
-            any("snapshots" in command or "stats" in command for command, _ in renamed_runner.calls)
-        )
+        self.assertEqual(renamed_runner.repository_queries(), [])
 
     def test_environment_files_override_unit_environment_in_declared_order(self):
         first = self.root / "first.env"
@@ -1214,7 +1220,7 @@ class ResticStatusTest(unittest.TestCase):
                 runner = DiscoveryRunner(script)
                 report = self.collect(runner, config_path=config)
                 self.assertEqual(report["overallStatus"], expected)
-                self.assertEqual(any("snapshots" in cmd for cmd, _ in runner.calls), not tag)
+                self.assertCountEqual(runner.repository_queries(), [] if tag else ["snapshots", "stats"])
                 if tag:
                     self.assertIn("all backup tags", report["jobs"][0]["statusText"])
 
@@ -1275,34 +1281,16 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(job["passwordFile"], str(self.password))
         self.assertEqual(job["discoveryError"], "")
 
-    def test_discovery_failure_uses_last_discovered_jobs(self):
-        config = self.root / "missing.json"
-        self.collect(
-            DiscoveryRunner(self.discovery_script()),
-            config_path=config,
-        )
-        failed_runner = DiscoveryRunner(self.discovery_script(), list_error=True)
-
-        report = self.collect(failed_runner, config_path=config)
-
-        self.assertEqual(report["overallStatus"], "unknown")
-        self.assertEqual(report["config"]["status"], "degraded")
-        self.assertEqual(report["config"]["source"], "systemd")
-        self.assertIn("Could not list user timers", report["config"]["error"])
-        self.assertEqual(len(report["jobs"]), 1)
-        self.assertEqual(report["jobs"][0]["id"], "restic-documents")
-        self.assertEqual(report["jobs"][0]["source"], "systemd-cache")
-
     def test_unchanged_discovery_cache_is_not_rewritten(self):
         config = self.root / "missing.json"
         runner = DiscoveryRunner(self.discovery_script())
         self.collect(runner, config_path=config)
         cache = restic_status.discovery_cache_file(self.cache, config)
-        inode = cache.stat().st_ino
+        os.utime(cache, (1, 1))
 
         self.collect(DiscoveryRunner(runner.script), config_path=config)
 
-        self.assertEqual(cache.stat().st_ino, inode)
+        self.assertEqual(cache.stat().st_mtime, 1)
 
     def test_cache_key_is_unchanged_for_file_based_jobs(self):
         job = {
@@ -1321,12 +1309,16 @@ class ResticStatusTest(unittest.TestCase):
         self.collect(DiscoveryRunner(self.discovery_script()), config_path=config)
         cache = restic_status.discovery_cache_file(self.cache, config)
         payload = json.loads(cache.read_text(encoding="utf-8"))
-        for job in payload["jobs"]:
-            del job["repository"], job["passwordCommand"]
-        payload["schemaVersion"] = 1
-        cache.write_text(json.dumps(payload), encoding="utf-8")
-
+        cache.write_text(json.dumps(dict(payload, schemaVersion=1)))
         self.assertIsNone(restic_status.load_discovery_cache(cache))
+
+        [job] = payload["jobs"]
+        for missing in ("repository", "passwordCommand"):
+            with self.subTest(missing=missing):
+                incomplete = job.copy()
+                del incomplete[missing]
+                cache.write_text(json.dumps(dict(payload, jobs=[incomplete])))
+                self.assertIsNone(restic_status.load_discovery_cache(cache))
 
     def test_empty_discovery_preserves_nonempty_cache_without_merging_it(self):
         config = self.root / "missing.json"
@@ -1645,7 +1637,7 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(report["overallStatus"], "running")
         self.assertEqual(job["repository"]["status"], "deferred")
         self.assertEqual(job["repository"]["snapshotCount"], 2)
-        self.assertFalse(any("snapshots" in command or "stats" in command for command, _ in runner.calls))
+        self.assertEqual(runner.repository_queries(), [])
 
     def test_refresh_waits_for_every_known_service_using_the_repository(self):
         class BusyRunner(FakeRunner):
@@ -1661,9 +1653,9 @@ class ResticStatusTest(unittest.TestCase):
         url = {key: value for key, value in home.items() if key not in {"repositoryFile", "checkService"}}
         config["jobs"] += [
             # The same repository, given as a location instead of a file.
-            dict(url, id="docs", service="docs.service", timer="docs.timer", checkService="docs-check.service",
+            dict(url, id="docs", tag="docs", service="docs.service", timer="docs.timer", checkService="docs-check.service",
                  repository="rest:http://backup.example/home"),
-            dict(url, id="other", service="other.service", timer="other.timer",
+            dict(url, id="other", tag="other", service="other.service", timer="other.timer",
                  repository="rest:http://backup.example/other"),
         ]
         self.config.write_text(json.dumps(config))
@@ -1672,9 +1664,11 @@ class ResticStatusTest(unittest.TestCase):
             runner = BusyRunner()
             runner.busy = busy
             jobs = self.collect(runner, force=force)["jobs"]
-            queries = sum("snapshots" in command for command, _ in runner.calls)
             result = [job["repository"]["status"] for job in jobs]
-            self.assertEqual(queries, 0 if not force else result.count("ready"))
+            for tag, state in zip(("home", "docs", "other"), result):
+                expected = ["snapshots", "stats"] if force and state == "ready" else []
+                self.assertCountEqual(runner.repository_queries(tag), expected, tag)
+            self.assertEqual(len(runner.repository_queries()), 2 * result.count("ready") if force else 0)
             self.assertEqual([job["repository"]["snapshotCount"] for job in jobs], [2, 2, 2])
             return result
 
@@ -2302,7 +2296,7 @@ class ResticStatusTest(unittest.TestCase):
         cached_runner = FakeRunner()
         cached_report = self.collect(cached_runner)
         self.assertEqual(cached_report["jobs"][0]["repository"]["status"], "stale")
-        self.assertFalse(any("snapshots" in command or "stats" in command for command, _ in cached_runner.calls))
+        self.assertEqual(cached_runner.repository_queries(), [])
 
     def test_failed_repository_refresh_backs_off_until_the_attempt_window_passes(self):
         self.collect(FakeRunner())
@@ -2311,13 +2305,11 @@ class ResticStatusTest(unittest.TestCase):
         backed_off = FakeRunner()
         stale = self.collect(backed_off, now=NOW + timedelta(minutes=21))
         self.assertEqual(stale["jobs"][0]["repository"]["status"], "stale")
-        self.assertFalse(
-            any("snapshots" in command or "stats" in command for command, _ in backed_off.calls)
-        )
+        self.assertEqual(backed_off.repository_queries(), [])
 
         recovered = FakeRunner()
         ready = self.collect(recovered, now=NOW + timedelta(minutes=40))
-        self.assertTrue(any("snapshots" in command for command, _ in recovered.calls))
+        self.assertCountEqual(recovered.repository_queries(), ["snapshots", "stats"])
         self.assertEqual(ready["jobs"][0]["repository"]["status"], "ready")
 
     def test_completed_run_refreshes_fresh_repository_cache_once(self):
@@ -2326,15 +2318,15 @@ class ResticStatusTest(unittest.TestCase):
 
         unchanged = FakeRunner()
         self.collect(unchanged, now=later)
-        self.assertFalse(any("snapshots" in command for command, _ in unchanged.calls))
+        self.assertEqual(unchanged.repository_queries(), [])
 
         finished = FakeRunner(history_age_hours=-2 / 60)
         self.collect(finished, now=later)
-        self.assertTrue(any("snapshots" in command for command, _ in finished.calls))
+        self.assertCountEqual(finished.repository_queries(), ["snapshots", "stats"])
 
         settled = FakeRunner(history_age_hours=-2 / 60)
         self.collect(settled, now=later + timedelta(minutes=1))
-        self.assertFalse(any("snapshots" in command for command, _ in settled.calls))
+        self.assertEqual(settled.repository_queries(), [])
 
     def test_failed_refresh_after_a_completed_run_still_backs_off(self):
         self.collect(FakeRunner())
@@ -2344,7 +2336,7 @@ class ResticStatusTest(unittest.TestCase):
         backed_off = FakeRunner(history_age_hours=-2 / 60)
         report = self.collect(backed_off, now=later + timedelta(minutes=1))
         self.assertEqual(report["jobs"][0]["repository"]["status"], "stale")
-        self.assertFalse(any("snapshots" in command for command, _ in backed_off.calls))
+        self.assertEqual(backed_off.repository_queries(), [])
 
     def rollback_job(self, runner: FakeRunner, now: datetime = NOW - timedelta(minutes=55)) -> dict:
         return self.collect(runner, now=now)["jobs"][0]
@@ -2413,26 +2405,26 @@ class ResticStatusTest(unittest.TestCase):
 
         same_run = RollbackRunner(latest="run1", journal_runs=("run1",))
         self.collect(same_run, now=rolled_back)
-        self.assertFalse(any("snapshots" in command for command, _ in same_run.calls))
+        self.assertEqual(same_run.repository_queries(), [])
 
         new_run = RollbackRunner()
         self.collect(new_run, now=rolled_back)
-        self.assertTrue(any("snapshots" in command for command, _ in new_run.calls))
+        self.assertCountEqual(new_run.repository_queries(), ["snapshots", "stats"])
 
         settled = RollbackRunner()
         self.collect(settled, now=rolled_back + timedelta(minutes=1))
-        self.assertFalse(any("snapshots" in command for command, _ in settled.calls))
+        self.assertEqual(settled.repository_queries(), [])
 
     def test_clock_rollback_after_a_run_refreshes_once_then_caches(self):
         self.collect(FakeRunner())
         # The run finished an hour "after" now: the clock has since moved back.
         future_run = FakeRunner(history_age_hours=-1)
         self.collect(future_run, now=NOW + timedelta(minutes=1))
-        self.assertTrue(any("snapshots" in command for command, _ in future_run.calls))
+        self.assertCountEqual(future_run.repository_queries(), ["snapshots", "stats"])
 
         settled = FakeRunner(history_age_hours=-1)
         self.collect(settled, now=NOW + timedelta(minutes=2))
-        self.assertFalse(any("snapshots" in command for command, _ in settled.calls))
+        self.assertEqual(settled.repository_queries(), [])
 
     def test_clock_rollback_after_a_run_keeps_failure_backoff(self):
         self.collect(FakeRunner())
@@ -2440,7 +2432,7 @@ class ResticStatusTest(unittest.TestCase):
 
         backed_off = FakeRunner(history_age_hours=-1)
         self.collect(backed_off, now=NOW + timedelta(minutes=2))
-        self.assertFalse(any("snapshots" in command for command, _ in backed_off.calls))
+        self.assertEqual(backed_off.repository_queries(), [])
 
     def test_forced_repository_refresh_bypasses_failure_backoff(self):
         self.collect(FakeRunner())
@@ -2448,7 +2440,7 @@ class ResticStatusTest(unittest.TestCase):
 
         forced = FakeRunner()
         self.collect(forced, force=True, now=NOW + timedelta(minutes=21))
-        self.assertTrue(any("snapshots" in command for command, _ in forced.calls))
+        self.assertCountEqual(forced.repository_queries(), ["snapshots", "stats"])
 
     def test_cached_lock_failures_back_off_and_allow_forced_recovery(self):
         for force in (False, True):
@@ -2463,12 +2455,12 @@ class ResticStatusTest(unittest.TestCase):
                 backed_off = FakeRunner()
                 cached = self.collect(backed_off, now=NOW + timedelta(minutes=17))
                 self.assertEqual(cached["jobs"][0]["repository"]["status"], "busy")
-                self.assertFalse(any("snapshots" in command or "stats" in command for command, _ in backed_off.calls))
+                self.assertEqual(backed_off.repository_queries(), [])
 
                 recovered = FakeRunner()
                 report = self.collect(recovered, force=force, now=NOW + timedelta(minutes=18 if force else 32))
                 self.assertEqual(report["jobs"][0]["repository"]["status"], "ready")
-                self.assertTrue(any("snapshots" in command for command, _ in recovered.calls))
+                self.assertCountEqual(recovered.repository_queries(), ["snapshots", "stats"])
 
     def test_missing_run_history_uses_timer_trigger_as_deadline(self):
         overdue = self.collect(FakeRunner(no_history=True, last_trigger_age_hours=100))
@@ -2569,7 +2561,7 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(cached_report["overallStatus"], "healthy")
         self.assertEqual(cached_report["jobs"][0]["repository"]["status"], "partial")
         self.assertIn("stats unavailable", cached_report["jobs"][0]["repository"]["error"])
-        self.assertFalse(any("snapshots" in command or "stats" in command for command, _ in cached_runner.calls))
+        self.assertEqual(cached_runner.repository_queries(), [])
 
     def test_existing_cache_directories_are_hardened(self):
         job_cache = restic_status.cache_file(self.cache, self.config, "home")
@@ -2592,9 +2584,11 @@ class ResticStatusTest(unittest.TestCase):
                 for directory in private_directories
             )
         )
-        self.assertTrue(
-            all(path.stat().st_mode & 0o777 == 0o600 for path in job_cache.parent.glob("*.json"))
-        )
+        files = set(job_cache.parent.glob("*.json"))
+        self.assertIn(job_cache, files)
+        self.assertIn(restic_status.discovery_cache_file(self.cache, self.config), files)
+        for path in files:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
 
     def test_unavailable_systemd_is_unknown_not_a_failure(self):
         report = self.collect(FakeRunner(systemd_unavailable=True))
@@ -2603,7 +2597,7 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(report["overallStatus"], "unknown")
         self.assertEqual(job["status"], "unknown")
         self.assertEqual(job["repository"]["status"], "ready")
-        self.assertTrue(all(issue["severity"] == "unknown" for issue in job["issues"]))
+        self.assertEqual({issue["severity"] for issue in job["issues"]}, {"unknown"})
 
     def test_a_successful_run_without_matching_snapshots_needs_attention(self):
         report = self.collect(FakeRunner(no_snapshots=True))
