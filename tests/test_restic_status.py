@@ -379,7 +379,8 @@ class DiscoveryRunner(FakeRunner):
         timer: str = "restic-documents.timer",
         trigger_error: bool = False,
     ):
-        super().__init__()
+        # Discovery fixtures don't need a systemd-analyze process for each job.
+        super().__init__(calendar="")
         self.script = script
         self.description = description
         self.list_error = list_error
@@ -513,6 +514,7 @@ class ResticStatusTest(unittest.TestCase):
     def test_missing_config_discovers_user_systemd_restic_jobs(self):
         script = self.discovery_script()
         runner = DiscoveryRunner(script)
+        runner.calendar = "daily UTC"
         report = self.collect(
             runner,
             config_path=self.root / "missing.json",
@@ -524,6 +526,7 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(len(report["jobs"]), 1)
         self.assertEqual(report["jobs"][0]["id"], "restic-documents")
         self.assertEqual(report["jobs"][0]["name"], "Documents")
+        self.assertEqual(report["jobs"][0]["timer"]["calendar"], ["daily UTC"])
         self.assertEqual(report["jobs"][0]["source"], "systemd")
         self.assertEqual(report["jobs"][0]["repository"]["snapshotCount"], 2)
         snapshot_call = next(call for call in runner.calls if "snapshots" in call[0])
@@ -1383,101 +1386,82 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(recovered["overallStatus"], "healthy")
 
     def test_discovery_requires_a_restic_backup_invocation(self):
-        direct_backup = (
-            "{ path=/usr/bin/restic ; argv[]=/usr/bin/restic backup /home ; "
-            "ignore_errors=no ; }"
+        prune = self.root / "backup-prune.sh"
+        prune.write_text("#!/bin/sh\n/usr/bin/restic prune\n")
+        for command, expected in (
+            ("/usr/bin/restic backup /home", True),
+            ("/usr/bin/restic --repo /tmp/repo --verbose backup /home", True),
+            ("/bin/bash -c restic backup /home", True),
+            ("/usr/bin/restic prune", False),
+            (str(prune), False),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.discover(command) is not None, expected)
+
+        multiple_commands = (
+            "{ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no ; } ; "
+            "{ path=/usr/bin/restic ; argv[]=/usr/bin/restic backup /home ; ignore_errors=no ; }"
         )
-        flagged_backup = (
-            "{ path=/usr/bin/restic ; argv[]=/usr/bin/restic --repo /tmp/repo "
-            "--verbose backup /home ; ignore_errors=no ; }"
-        )
-        prune = (
-            "{ path=/usr/bin/restic ; argv[]=/usr/bin/restic prune ; "
-            "ignore_errors=no ; }"
-        )
-        multiple_commands = " ; ".join(
-            (
-                "{ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no ; }",
-                "{ path=/usr/bin/restic ; argv[]=/usr/bin/restic backup /home ; "
-                "ignore_errors=no ; }",
-            )
-        )
-        shell_command = (
-            "{ path=/bin/bash ; "
-            "argv[]=/bin/bash -c restic backup /home ; "
-            "ignore_errors=no ; }"
-        )
+        self.assertIsNotNone(restic_status.discovered_job(
+            "backup.service", "backup.timer", {"ExecStart": multiple_commands},
+        ))
 
         cases = [
-            (direct_backup, "", True),
-            (flagged_backup, "", True),
-            (multiple_commands, "", True),
-            (shell_command, "", True),
-            ("", '"$RESTIC" backup --tag home /home', True),
-            ("", "/bin/bash -c 'restic backup /home'", True),
-            ("", "/bin/bash -lc 'exec nice -n19 restic backup /home'", True),
-            ("", "/bin/bash -O extglob -c 'restic backup /home'", True),
-            ("", "/bin/bash -euo pipefail -c 'restic backup /home'", True),
-            ("", "/bin/bash -oe pipefail -c 'restic backup /home'", True),
-            ("", "/bin/bash -euoc pipefail 'restic backup /home'", True),
-            ("", "/bin/bash -oo errexit pipefail -c 'restic backup /home'", True),
-            ("", "nice -n19 restic backup /home", True),
-            ("", "nice -n 19 restic backup /home", True),
-            ("", "ionice -c3 restic backup /home", True),
-            ("", "chrt -i 0 restic backup /home", True),
-            ("", "timeout 3600 restic backup /home", True),
-            ("", "timeout --signal TERM 3600 restic backup /home", True),
-            ("", "flock -n /tmp/restic.lock restic backup /home", True),
-            ("", "flock --timeout 5 /tmp/restic.lock restic backup /home", True),
-            ("", "systemd-inhibit --what=sleep restic backup /home", True),
-            ("", "systemd-inhibit --what sleep restic backup /home", True),
-            ("", "restic --verbose=2 backup /home", True),
-            ("", "restic --stuck-request-timeout 10m backup /home", True),
-            ("", "restic --http-user-agent agent backup /home", True),
-            ("", "restic --insecure-no-password backup /home", True),
-            ("", "restic backup --dry-run=false /home", True),
-            ("", "restic backup -qn=false /home", True),
-            ("", "restic backup -n --dry-run=0 /home", True),
-            ("", "restic backup -en -Hname --exclude -n --tag --dry-run /home", True),
-            ("", "restic backup -rnas:/repo -p/new/password /home", True),
-            ("", "restic backup /home -- -n", True),
-            ("", "restic backup --dry-run /home\nrestic backup /home", True),
-            ("", "until restic backup /home; do sleep 60; done", True),
-            ("", "while ! nice restic backup /home\ndo\n  sleep 60\ndone", True),
-            ("", "until log=$(restic backup /home); do sleep 60; done", True),
-            ("", "until restic unlock; do sleep 60; done", False),
-            (prune, "", False),
-            ("", "# restic backup\n/usr/bin/restic prune", False),
-            (
-                "{ path=/tmp/backup-prune.sh ; argv[]=/tmp/backup-prune.sh ; "
-                "ignore_errors=no ; }",
-                "/usr/bin/restic prune",
-                False,
-            ),
-            ("", "/usr/bin/restic forget --tag backup", False),
-            ("", "restic backup --dry-run /home", False),
-            ("", "restic backup -n /home", False),
-            ("", "restic backup -qn /home", False),
-            ("", "restic backup -nx /home", False),
-            ("", "restic backup -n=true /home", False),
-            ("", "restic backup --dry-run=1 /home", False),
-            ("", "restic backup --dry-run=True /home", False),
-            ("", "restic backup --dry-run=false -n=T /home", False),
-            ("", "restic backup --help", False),
-            ("", "/bin/bash -c 'restic backup -n /home'", False),
-            ("", 'echo "restic backup"', False),
-            ("", "/bin/bash -c 'restic prune --tag backup'", False),
-            ("", "/bin/bash -c 'echo restic backup'", False),
-            ("", "/bin/bash -c \"bash -c 'restic backup /home'\"", False),
-            ("", "flock /tmp/restic.lock -c 'restic backup /home'", False),
+            ('"$RESTIC" backup --tag home /home', True),
+            ("/bin/bash -c 'restic backup /home'", True),
+            ("/bin/bash -lc 'exec nice -n19 restic backup /home'", True),
+            ("/bin/bash -O extglob -c 'restic backup /home'", True),
+            ("/bin/bash -euo pipefail -c 'restic backup /home'", True),
+            ("/bin/bash -oe pipefail -c 'restic backup /home'", True),
+            ("/bin/bash -euoc pipefail 'restic backup /home'", True),
+            ("/bin/bash -oo errexit pipefail -c 'restic backup /home'", True),
+            ("nice -n19 restic backup /home", True),
+            ("nice -n 19 restic backup /home", True),
+            ("ionice -c3 restic backup /home", True),
+            ("chrt -i 0 restic backup /home", True),
+            ("timeout 3600 restic backup /home", True),
+            ("timeout --signal TERM 3600 restic backup /home", True),
+            ("flock -n /tmp/restic.lock restic backup /home", True),
+            ("flock --timeout 5 /tmp/restic.lock restic backup /home", True),
+            ("systemd-inhibit --what=sleep restic backup /home", True),
+            ("systemd-inhibit --what sleep restic backup /home", True),
+            ("restic --verbose=2 backup /home", True),
+            ("restic --stuck-request-timeout 10m backup /home", True),
+            ("restic --http-user-agent agent backup /home", True),
+            ("restic --insecure-no-password backup /home", True),
+            ("restic backup --dry-run=false /home", True),
+            ("restic backup -qn=false /home", True),
+            ("restic backup -n --dry-run=0 /home", True),
+            ("restic backup -en -Hname --exclude -n --tag --dry-run /home", True),
+            ("restic backup -rnas:/repo -p/new/password /home", True),
+            ("restic backup /home -- -n", True),
+            ("restic backup --dry-run /home\nrestic backup /home", True),
+            ("until restic backup /home; do sleep 60; done", True),
+            ("while ! nice restic backup /home\ndo\n  sleep 60\ndone", True),
+            ("until log=$(restic backup /home); do sleep 60; done", True),
+            ("until restic unlock; do sleep 60; done", False),
+            ("# restic backup\n/usr/bin/restic prune", False),
+            ("/usr/bin/restic forget --tag backup", False),
+            ("restic backup --dry-run /home", False),
+            ("restic backup -n /home", False),
+            ("restic backup -qn /home", False),
+            ("restic backup -nx /home", False),
+            ("restic backup -n=true /home", False),
+            ("restic backup --dry-run=1 /home", False),
+            ("restic backup --dry-run=True /home", False),
+            ("restic backup --dry-run=false -n=T /home", False),
+            ("restic backup --help", False),
+            ("/bin/bash -c 'restic backup -n /home'", False),
+            ('echo "restic backup"', False),
+            ("/bin/bash -c 'restic prune --tag backup'", False),
+            ("/bin/bash -c 'echo restic backup'", False),
+            ("/bin/bash -c \"bash -c 'restic backup /home'\"", False),
+            ("flock /tmp/restic.lock -c 'restic backup /home'", False),
         ]
 
-        for exec_text, script_text, expected in cases:
-            with self.subTest(exec_text=exec_text, script_text=script_text):
-                with patch.object(restic_status, "read_wrapper_script", return_value=script_text):
-                    found = any(restic_status.exec_backup(path, argv)
-                                for path, argv in restic_status.exec_entries(exec_text))
-                self.assertEqual(found or restic_status.script_backup(script_text) is not None, expected)
+        for script, expected in cases:
+            with self.subTest(script=script):
+                self.assertEqual(restic_status.script_backup(script) is not None, expected)
 
     def test_uninspectable_new_units_do_not_degrade_known_jobs(self):
         script = self.discovery_script()
