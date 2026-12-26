@@ -98,12 +98,6 @@ def alive(pid: int) -> bool:
     return state != "Z"
 
 
-def node(path: str, kind: str = "file", size: int | None = 1) -> str:
-    return json.dumps({
-        "struct_type": "node", "name": Path(path).name, "type": kind, "path": path, "size": size,
-    })
-
-
 class ResticBrowseTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -220,62 +214,48 @@ class ResticBrowseTest(unittest.TestCase):
         ])
         self.assertEqual(args.path, "/home/test/Documents")
 
-    def test_directory_listing_keeps_only_direct_children_with_folders_first(self):
-        runner = ListRunner("\n".join([
-            json.dumps({"struct_type": "snapshot", "id": SNAPSHOT}),
-            node("/home/test", "dir", None),
-            node("/home/test/zeta.txt"),
-            node("/home/test/Alpha", "dir", None),
-            node("/home/test/Alpha/nested.txt"),
-            node("/home/test/beta.txt"),
-        ]))
-
-        entries, truncated, kind = restic_browse.list_directory(["restic"], SNAPSHOT, "/home/test", runner, 30)
-
-        self.assertEqual([entry["name"] for entry in entries], ["Alpha", "beta.txt", "zeta.txt"])
-        self.assertFalse(truncated)
-        self.assertEqual(kind, "dir")
-        self.assertEqual(runner.calls[0][-3:], ["ls", SNAPSHOT, "/home/test"])
-
-    def test_directory_listing_tells_an_empty_folder_from_a_missing_one(self):
-        snapshot_line = json.dumps({"struct_type": "snapshot", "id": SNAPSHOT})
-        empty = ListRunner("\n".join([snapshot_line, node("/home/test/Empty", "dir", None)]))
-        missing = ListRunner(snapshot_line)
-
-        single = ListRunner("\n".join([snapshot_line, node("/home/test/config.toml")]))
-        self.assertEqual(
-            restic_browse.list_directory(["restic"], SNAPSHOT, "/home/test/Empty", empty, 30), ([], False, "dir")
-        )
-        self.assertEqual(
-            restic_browse.list_directory(["restic"], SNAPSHOT, "/home/test/Gone", missing, 30), ([], False, "missing")
-        )
-        self.assertEqual(
-            restic_browse.list_directory(["restic"], SNAPSHOT, "/home/test/config.toml", single, 30), ([], False, "file")
-        )
-        self.assertEqual(restic_browse.list_directory(["restic"], SNAPSHOT, "/", missing, 30)[2], "dir")
-
     def test_directory_listing_accepts_current_and_legacy_node_markers(self):
         for markers in ({"message_type": "node"}, {"struct_type": "node"},
                         {"message_type": "node", "struct_type": "node"}):
             with self.subTest(markers=markers):
+                folder = {**markers, "path": "/home/test/Zoo", "type": "dir", "size": None}
+                single = {**markers, "path": "/home/test/Bravo", "type": "file", "name": "Bravo", "size": 0}
                 records = [
-                    {**markers, "path": "/home/test", "type": "dir"},
-                    {**markers, "path": "/home/test/zeta.txt", "type": "file"},
-                    {**markers, "path": "/home/test/Empty", "type": "dir"},
-                    {**markers, "path": "/home/test/nested/child", "type": "file"},
                     {"message_type": "snapshot", "struct_type": "snapshot", "path": "/home/test/ignored"},
+                    {**markers, "path": "/home/test", "type": "dir"},
+                    single, folder,
+                    {**markers, "path": "/home/test/Zoo/nested", "type": "file"},
+                    {**markers, "path": "/home/test/alpha", "type": "file", "size": 42},
                 ]
-                runner = ListRunner("\n".join(json.dumps(record) for record in records))
+                runner = ListRunner("\n".join(map(json.dumps, records)))
                 entries, truncated, kind = restic_browse.list_directory(["restic"], SNAPSHOT, "/home/test", runner, 30)
-                self.assertEqual([entry["name"] for entry in entries], ["Empty", "zeta.txt"])
+                self.assertEqual(runner.calls, [["restic", "ls", SNAPSHOT, "/home/test"]])
+                self.assertEqual([(e["name"], e["path"], e["type"], e["size"]) for e in entries], [
+                    ("Zoo", "/home/test/Zoo", "dir", None),
+                    ("alpha", "/home/test/alpha", "file", 42),
+                    ("Bravo", "/home/test/Bravo", "file", 0),
+                ])
                 self.assertFalse(truncated)
                 self.assertEqual(kind, "dir")
-                empty = ListRunner(json.dumps(records[2]))
-                self.assertEqual(restic_browse.list_directory(["restic"], SNAPSHOT, "/home/test/Empty", empty, 30),
-                                 ([], False, "dir"))
-                single = ListRunner(json.dumps(records[1]))
-                self.assertEqual(restic_browse.list_directory(["restic"], SNAPSHOT, "/home/test/zeta.txt", single, 30),
-                                 ([], False, "file"))
+                for entry in (folder, single):
+                    runner = ListRunner(json.dumps(entry))
+                    self.assertEqual(restic_browse.list_directory(["restic"], SNAPSHOT, entry["path"], runner, 30),
+                                     ([], False, entry["type"]))
+
+    def test_directory_listing_distinguishes_the_root_from_a_missing_folder(self):
+        runner = ListRunner(json.dumps({"struct_type": "snapshot", "id": SNAPSHOT}))
+        for path, kind in (("/", "dir"), ("/home/test/Gone", "missing")):
+            self.assertEqual(restic_browse.list_directory(["restic"], SNAPSHOT, path, runner, 30),
+                             ([], False, kind))
+
+    def test_directory_listing_sorts_before_truncating(self):
+        records = [json.dumps({"message_type": "node", "path": path, "type": "file"}) for path in ("/c", "/b", "/a")]
+        with patch.object(restic_browse, "MAX_ENTRIES", 2):
+            for count, names in ((2, ["b", "c"]), (3, ["a", "b"])):
+                runner = ListRunner("\n".join(records[:count]))
+                entries, truncated, _ = restic_browse.list_directory(["restic"], SNAPSHOT, "/", runner, 30)
+                self.assertEqual([entry["name"] for entry in entries], names)
+                self.assertEqual(truncated, count > 2)
 
     def test_snapshots_are_newest_first_and_filtered_by_tag(self):
         runner = ListRunner(json.dumps([
@@ -287,6 +267,8 @@ class ResticBrowseTest(unittest.TestCase):
         snapshots = restic_browse.list_snapshots({"tag": "home"}, ["restic"], runner, 30)
 
         self.assertEqual([snapshot["shortId"] for snapshot in snapshots], ["bbbbbbbb", "aaaaaaaa"])
+        self.assertEqual(snapshots[0]["hostname"], "forge")
+        self.assertEqual(snapshots[0]["paths"], ["/home/test"])
         self.assertEqual(runner.calls[0][-2:], ["snapshots", "--tag=home"])
 
     def test_restic_failures_become_readable_errors(self):
@@ -328,7 +310,7 @@ class ResticBrowseTest(unittest.TestCase):
         runner = ListRunner("")
         with self.assertRaisesRegex(restic_browse.BrowseError, "Unknown backup job: home"):
             restic_browse.resolve_job(config, cache, "home", runner, 30)
-        self.assertTrue(all(command[0] == "systemctl" for command in runner.calls))
+        self.assertEqual({command[0] for command in runner.calls}, {"systemctl"})
 
         status.save_discovery_cache(status.discovery_cache_file(cache, config), [job], cache)
         runner = ListRunner("")
