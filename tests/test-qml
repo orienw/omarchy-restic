@@ -4,14 +4,15 @@ set -euo pipefail
 
 TEST_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_DIR=$(cd "$TEST_DIR/.." && pwd)
+OMARCHY_ROOT=${OMARCHY_PATH:-/usr/share/omarchy}
 TEST_RUNTIME=$(mktemp -d /tmp/omarchy-restic-runtime.XXXXXX)
 IMPORT_ROOT="$TEST_RUNTIME/imports"
 TEST_BIN="$TEST_RUNTIME/bin"
 trap 'rm -rf -- "$TEST_RUNTIME"' EXIT
 chmod 700 "$TEST_RUNTIME"
 mkdir -p "$IMPORT_ROOT/qs" "$TEST_BIN"
-ln -s /usr/share/omarchy/shell/Ui "$IMPORT_ROOT/qs/Ui"
-ln -s /usr/share/omarchy/shell/Commons "$IMPORT_ROOT/qs/Commons"
+ln -s "$OMARCHY_ROOT/shell/Ui" "$IMPORT_ROOT/qs/Ui"
+ln -s "$OMARCHY_ROOT/shell/Commons" "$IMPORT_ROOT/qs/Commons"
 
 cat > "$TEST_BIN/systemctl" <<'PY'
 #!/usr/bin/env python3
@@ -46,7 +47,7 @@ run_test() {
     printf '%s\n' "$output" >&2
     exit 1
   fi
-  if ! grep -q "$expected" <<<"$output"; then
+  if ! grep -q "$expected" <<<"$output" || grep -Eq 'WARN scene:|ERROR qml:|CRITICAL' <<<"$output"; then
     printf '%s\n' "$output" >&2
     exit 1
   fi
@@ -70,8 +71,9 @@ import json
 import sys
 import time
 
-# Slow enough that a settings change can land while a run is under way.
-time.sleep(0.2)
+# Only the manual refresh needs to span the settings debounce.
+if "--force-repositories" in sys.argv:
+    time.sleep(0.3)
 
 options = dict(argument.split("=", 1) for argument in sys.argv[1:] if argument.startswith("--") and "=" in argument)
 print(json.dumps({
@@ -85,4 +87,4 @@ print(json.dumps({
 PY
 run_test "$TEST_DIR/test-startup.qml" "startup tests passed" "$STARTUP_PLUGIN_DIR"
 
-printf 'Headless QML model, service, and startup tests passed\n'
+printf 'Headless QML model, service, browser, and startup tests passed\n'

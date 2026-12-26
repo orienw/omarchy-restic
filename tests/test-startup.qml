@@ -69,7 +69,10 @@ ShellRoot {
 
       if (root.stage === 0) {
         // Change settings while a run with the old ones is under way.
-        service.refresh(false)
+        if (service.refresh(true) !== "started" || !service.refreshing) {
+          root.fail("manual refresh did not start")
+          return
+        }
         scopedShell.barConfig = { layout: { center: [{
           id: "io.github.orienw.restic", jobsFile: "~/updated jobs.json",
           refreshIntervalSec: 90, repositoryRefreshMinutes: 11, logLines: 8

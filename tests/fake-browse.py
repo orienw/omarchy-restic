@@ -1,6 +1,5 @@
 import json
 import sys
-import time
 
 command = sys.argv[1]
 options = dict(argument.split("=", 1) for argument in sys.argv[2:])
@@ -44,8 +43,6 @@ elif options["--path"] in ("/home/test/Empty", "/home/test/Gone", "/home/test/co
     print(json.dumps({"type": "entries", "path": options["--path"], "truncated": False, "entries": [],
                       "exists": kind == "dir", "kind": kind}))
 elif options["--path"] == "/home/test/Swap":
-    if options["--job"] in ("swaproot", "linkroot") and options["--snapshot"] == "b" * 64:
-        time.sleep(0.6)
     # linkroot: the root is a symlink in the newest snapshot and a folder before.
     link = "a" * 64 if options["--job"] != "linkroot" else "b" * 64
     if options["--snapshot"] == link:

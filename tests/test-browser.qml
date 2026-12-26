@@ -60,8 +60,30 @@ ShellRoot {
     }
   }
 
+  // Switch as soon as the opening request has been dispatched, before
+  // the helper can deliver its listing.
+  Connections {
+    target: loader.item
+    function onLoadingChanged() {
+      if (!target.loading) return
+      if (!loader.visible) {
+        root.fail("a query started after leaving the browser")
+        return
+      }
+      if (!target.snapshot || (root.stage !== 72 && root.stage !== 74)) return
+      Qt.callLater(function() {
+        if (!loader.item.loading || loader.item.listingReady) {
+          root.fail("missed the opening listing at stage " + root.stage)
+          return
+        }
+        loader.item.switchSnapshot(1)
+        root.stage++
+      })
+    }
+  }
+
   Timer {
-    interval: 50
+    interval: 20
     running: true
     repeat: true
     onTriggered: {
@@ -70,8 +92,7 @@ ShellRoot {
         root.fail("the snapshot browser failed to load")
         return
       }
-      // Stages 72 and 74 race the first listing on purpose, so they run while loading.
-      if (!browser || (browser.loading && root.stage !== 72 && root.stage !== 74)) return
+      if (!browser || browser.loading) return
 
       if (root.stage === 0) {
         if (browser.path !== "/home/test" || browser.entries.length !== 4) return
@@ -252,17 +273,6 @@ ShellRoot {
         return
       }
 
-      if (root.stage === 72) {
-        if (browser.snapshots.length === 0) return
-        if (browser.listingReady) {
-          root.fail("the slow first listing finished before the switch could race it")
-          return
-        }
-        browser.switchSnapshot(1)
-        root.stage = 73
-        return
-      }
-
       if (root.stage === 73) {
         if (!browser.listingReady) return
         if (browser.path !== "/home/test/Swap" || browser.selectedName !== ""
@@ -273,13 +283,6 @@ ShellRoot {
         }
         browser.open({ id: "linkroot", name: "Link root" })
         root.stage = 74
-        return
-      }
-
-      if (root.stage === 74) {
-        if (browser.snapshots.length === 0) return
-        browser.switchSnapshot(1)
-        root.stage = 75
         return
       }
 
@@ -360,6 +363,9 @@ ShellRoot {
             + [point.y, dismiss.height, browser.height, browser.contentHeight, browser.contentY].join(", "))
           return
         }
+      } else {
+        root.fail("unexpected browser stage " + root.stage)
+        return
       }
 
       console.log("browser tests passed")
