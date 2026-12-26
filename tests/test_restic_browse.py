@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -33,7 +34,7 @@ if mode == "partial":
     partial = Path(args[args.index("--target") + 1])
     partial.mkdir(parents=True, exist_ok=True)
     (partial / "big.iso").write_text("half")
-print(json.dumps({"message_type": "status", "percent_done": 0.5}), flush=True)
+progress = json.dumps({"message_type": "status", "percent_done": 0.5})
 if mode in ("slow", "partial", "wrapper", "wrapper-cleanup"):
     import signal, subprocess
     marker = os.environ.get("FAKE_RESTIC_TERM_MARKER")
@@ -46,18 +47,22 @@ if mode in ("slow", "partial", "wrapper", "wrapper-cleanup"):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         Path(os.environ["FAKE_RESTIC_CHILD"]).write_text(str(child.pid))
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        print(progress, flush=True)
         child.wait()
-    if mode == "wrapper-cleanup":
+    elif mode == "wrapper-cleanup":
         # The wrapper exits at once; its child needs a second to clean up.
         cleanup = "; ".join([
             "import signal, sys, time",
             "from pathlib import Path",
             "signal.signal(signal.SIGTERM, lambda *_: (time.sleep(1), Path(sys.argv[1]).write_text('clean'), sys.exit(0)))",
+            "print(sys.argv[2], flush=True)",
             "time.sleep(60)",
         ])
-        subprocess.Popen([sys.executable, "-c", cleanup, os.environ["FAKE_RESTIC_CLEANED"]])
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+        subprocess.Popen([sys.executable, "-c", cleanup, os.environ["FAKE_RESTIC_CLEANED"], progress])
+    else:
+        print(progress, flush=True)
     time.sleep(30)
+print(progress, flush=True)
 target = Path(args[args.index("--target") + 1])
 name = re.sub(r"\\\\(.)", r"\\1", args[args.index("--include") + 1].lstrip("/"))
 if mode != "empty":
@@ -352,16 +357,31 @@ class ResticBrowseTest(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
     def start_restore(self, mode: str, **env: str) -> subprocess.Popen:
+        helper = [sys.executable, str(PROJECT_DIR / "scripts" / "restic_browse.py")]
+        if mode == "wrapper":
+            # Only the stubborn wrapper needs to exhaust the cancellation grace.
+            helper = [sys.executable, "-c",
+                      "import restic_browse as b; b.CANCEL_GRACE_SECONDS = 0.5; raise SystemExit(b.main())"]
         process = subprocess.Popen(
-            [sys.executable, str(PROJECT_DIR / "scripts" / "restic_browse.py"), "restore",
+            helper + ["restore",
              "--config", str(self.config()), "--cache-dir", str(self.root / "cache"), "--job", "home",
              "--snapshot", SNAPSHOT, "--path", "/home/test/big.iso", "--target-root", str(self.root / "out")],
-            stdout=subprocess.PIPE, text=True, env=dict(os.environ, FAKE_RESTIC_MODE=mode, **env),
+            cwd=PROJECT_DIR / "scripts", stdout=subprocess.PIPE, text=True,
+            env=dict(os.environ, FAKE_RESTIC_MODE=mode, **env),
         )
-        self.addCleanup(process.stdout.close)
+        self.enterContext(process)
         self.addCleanup(process.kill)
+        self.assertTrue(select.select([process.stdout], [], [], 10)[0], "restore never reported progress")
         self.assertEqual(json.loads(process.stdout.readline())["type"], "progress")
         return process
+
+    def cancel(self, process: subprocess.Popen) -> dict:
+        process.terminate()
+        output, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0)
+        event = json.loads(output)
+        self.assertEqual(event["type"], "cancelled")
+        return event
 
     def wait_for(self, condition, timeout: float = 10) -> bool:
         deadline = time.monotonic() + timeout
@@ -374,22 +394,17 @@ class ResticBrowseTest(unittest.TestCase):
     def test_cancel_stops_restic_and_reports_cancelled(self):
         marker = self.root / "terminated"
         process = self.start_restore("slow", FAKE_RESTIC_TERM_MARKER=str(marker))
-        process.send_signal(signal.SIGTERM)
-        event = json.loads(process.stdout.readline())
-
-        self.assertEqual(process.wait(timeout=10), 0)
-        self.assertEqual(event, {"type": "cancelled", "folder": ""})
+        self.assertEqual(self.cancel(process), {"type": "cancelled", "folder": ""})
         self.assertTrue(marker.exists())
         self.assertEqual(list((self.root / "out").iterdir()), [])
 
     def test_cancel_names_the_folder_that_kept_partial_files(self):
         process = self.start_restore("partial")
-        process.send_signal(signal.SIGTERM)
-        event = json.loads(process.stdout.readline())
-
-        self.assertEqual(process.wait(timeout=10), 0)
-        self.assertEqual(event["type"], "cancelled")
-        self.assertEqual([path.name for path in Path(event["folder"]).iterdir()], ["big.iso"])
+        event = self.cancel(process)
+        folder = Path(event["folder"])
+        self.assertEqual(folder.parent, self.root / "out")
+        self.assertEqual(list(folder.iterdir()), [folder / "big.iso"])
+        self.assertEqual((folder / "big.iso").read_text(), "half")
 
     def test_restic_that_cannot_start_leaves_no_folder(self):
         self.restic.write_bytes(b"\x7fELF-not-really")
@@ -406,26 +421,16 @@ class ResticBrowseTest(unittest.TestCase):
     def test_cancel_stops_every_process_a_restic_wrapper_started(self):
         child_file = self.root / "child.pid"
         process = self.start_restore("wrapper", FAKE_RESTIC_CHILD=str(child_file))
-        self.assertTrue(self.wait_for(child_file.exists))
         child = int(child_file.read_text())
         self.addCleanup(lambda: os.kill(child, signal.SIGKILL) if alive(child) else None)
 
-        started = time.monotonic()
-        process.send_signal(signal.SIGTERM)
-        event = json.loads(process.stdout.readline())
-        self.assertEqual(process.wait(timeout=10), 0)
-        self.assertEqual(event["type"], "cancelled")
-        self.assertLess(time.monotonic() - started, 30)
+        self.cancel(process)
         self.assertTrue(self.wait_for(lambda: not alive(child)))
 
     def test_cancel_waits_for_restic_cleanup_after_the_wrapper_exits(self):
         cleaned = self.root / "cleaned"
         process = self.start_restore("wrapper-cleanup", FAKE_RESTIC_CLEANED=str(cleaned))
-        time.sleep(0.5)
-        process.send_signal(signal.SIGTERM)
-        event = json.loads(process.stdout.readline())
-        self.assertEqual(process.wait(timeout=20), 0)
-        self.assertEqual(event["type"], "cancelled")
+        self.cancel(process)
         self.assertTrue(cleaned.exists(), "restic was killed before it finished cleaning up")
 
     def test_killed_helper_asks_restic_to_stop(self):

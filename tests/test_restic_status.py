@@ -2816,15 +2816,6 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(report["config"]["status"], "error")
         self.assertIn("jobs[0].maxRunAgeHours", report["config"]["error"])
 
-    def test_runner_terminates_timed_out_commands(self):
-        started = time.perf_counter()
-        with self.assertRaises(subprocess.TimeoutExpired):
-            restic_status.Runner().run(
-                [sys.executable, "-c", "import time; time.sleep(60)"],
-                timeout=1,
-            )
-        self.assertLess(time.perf_counter() - started, 10)
-
     def test_machine_output_splits_only_on_newlines(self):
         properties = restic_status.parse_properties(
             "Description=restic backup of Docs\u0085Work to nas\nLoadState=loaded\n"
@@ -2842,12 +2833,13 @@ class ResticStatusTest(unittest.TestCase):
         self.assertEqual(runs[0]["durationSec"], 300)
 
     def test_runner_children_stop_when_the_collector_is_killed(self):
+        ready = self.root / "ready"
         marker = self.root / "terminated"
         child = "\n".join([
             "import signal, sys, time",
             "from pathlib import Path",
             f"signal.signal(signal.SIGTERM, lambda *_: (Path({str(marker)!r}).write_text('x'), sys.exit(0)))",
-            "print('ready', flush=True)",
+            f"Path({str(ready)!r}).touch()",
             "time.sleep(60)",
         ])
         collector = subprocess.Popen([
@@ -2859,14 +2851,19 @@ class ResticStatusTest(unittest.TestCase):
                 f"restic_status.Runner().run([sys.executable, '-c', {child!r}], timeout=60)",
             ]),
         ])
+        self.enterContext(collector)
         self.addCleanup(collector.kill)
-        time.sleep(1)
+
+        def wait_for(path):
+            deadline = time.monotonic() + 10
+            while not path.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(path.exists(), path.name)
+
+        wait_for(ready)
         collector.kill()
         collector.wait(timeout=10)
-        deadline = time.monotonic() + 10
-        while not marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(marker.exists())
+        wait_for(marker)
 
     def test_runner_timeout_lets_the_whole_group_finish_cleanup(self):
         cleaned = self.root / "cleaned"
@@ -2881,40 +2878,44 @@ class ResticStatusTest(unittest.TestCase):
             f"subprocess.Popen([sys.executable, '-c', {child!r}])",
             "time.sleep(60)",
         ])
+        started = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):
             restic_status.Runner().run([sys.executable, "-c", leader], timeout=1)
+        self.assertLess(time.monotonic() - started, 10)
         self.assertTrue(cleaned.exists(), "the group was killed before its cleanup finished")
 
-    def test_runner_kills_descendants_and_bounds_pipe_cleanup(self):
-        for detached in (False, True):
-            with self.subTest(detached=detached):
-                pid_file = self.root / "child.pid"
-                code = "\n".join([
-                    "import signal, subprocess, sys, time",
-                    "from pathlib import Path",
-                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
-                    f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session={detached!r})",
-                    "Path(sys.argv[1]).write_text(str(child.pid))",
-                    "time.sleep(60)",
-                ])
-                started = time.perf_counter()
+    def test_runner_kills_the_stubborn_group_without_waiting_for_detached_children(self):
+        pids = self.root / "pids"
+        code = "\n".join([
+            "import os, signal, subprocess, sys, time",
+            "from pathlib import Path",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            "cmd = [sys.executable, '-c', 'import time; time.sleep(60)']",
+            "child = subprocess.Popen(cmd)",
+            "detached = subprocess.Popen(cmd, start_new_session=True)",
+            "Path(sys.argv[1]).write_text(f'{os.getpid()} {child.pid} {detached.pid}')",
+            "time.sleep(60)",
+        ])
+        started = time.monotonic()
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                restic_status.Runner().run([sys.executable, "-c", code, str(pids)], timeout=1)
+            self.assertLess(time.monotonic() - started, 14)
+            leader, child, detached = map(int, pids.read_text().split())
+            for pid in (leader, child):
                 try:
-                    with self.assertRaises(subprocess.TimeoutExpired):
-                        restic_status.Runner().run([sys.executable, "-c", code, str(pid_file)], timeout=1)
-                    self.assertLess(time.perf_counter() - started, 14)
-                    child_pid = int(pid_file.read_text())
-                    if not detached:
-                        try:
-                            state = Path(f"/proc/{child_pid}/stat").read_text().split(") ", 1)[1].split()[0]
-                        except (FileNotFoundError, ProcessLookupError):
-                            state = None
-                        self.assertIn(state, (None, "Z"))
-                finally:
-                    if pid_file.exists():
-                        try:
-                            os.kill(int(pid_file.read_text()), signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+                    state = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].split()[0]
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                self.assertEqual(state, "Z", f"process {pid} survived the timeout")
+            self.assertEqual(os.getpgid(detached), detached)
+        finally:
+            if pids.exists():
+                for pid in map(int, pids.read_text().split()):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
 
 if __name__ == "__main__":
